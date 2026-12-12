@@ -47,7 +47,7 @@ class CardStudy:
         cats = [ALL, MINE] + KATEGORILER
         self.cat = ctk.CTkOptionMenu(bar, values=cats, width=230, fg_color="#2A2F45", button_color="#3949AB",
                                      button_hover_color="#303F9F", dropdown_fg_color="#1E2240",
-                                     command=lambda v: (self._opt("cat", v), self.next(fresh=True)))
+                                     command=self.set_cat)
         self.cat.set(self.opts.get("cat", ALL)); self.cat.pack(side="left")
         self.mode = ctk.CTkSegmentedButton(bar, values=["Tanı", "Hatırla", "Dinle", "Test"], selected_color="#00897B",
                                            command=lambda v: (self._opt("mode", v), self.next(fresh=True)))
@@ -58,6 +58,17 @@ class CardStudy:
                       command=lambda: self._opt("say", self.sayv.get())).pack(side="left", padx=(6, 4))
         ctk.CTkSwitch(bar, text="Açık gelsin", variable=self.openv, progress_color="#00897B",
                       command=lambda: (self._opt("open", self.openv.get()), self.next(fresh=True))).pack(side="left", padx=4)
+        chips = ctk.CTkFrame(self.frame, fg_color="transparent"); chips.pack(fill="x", padx=14, pady=(6, 0))
+        self.chip_btns = {}
+        for c in [ALL, MINE, "Fiiller", "Zamirler", "Edat ve bağlaçlar", "Sıfatlar", "Zarflar", "Soru kelimeleri",
+                  "Selamlaşma ve kalıplar"]:
+            label = {"Edat ve bağlaçlar": "Edat/Bağlaç", "Selamlaşma ve kalıplar": "Kalıplar", ALL: "Hepsi",
+                     "Soru kelimeleri": "Soru"}.get(c, c)
+            b = ctk.CTkButton(chips, text=label, height=28, width=10, corner_radius=14, font=("Segoe UI", 12, "bold"),
+                              fg_color="#2A2F45", hover_color="#3A4060",
+                              command=lambda c=c: self.set_cat(c))
+            b.pack(side="left", padx=3)
+            self.chip_btns[c] = b
         self.stat = ctk.CTkLabel(self.frame, text="", font=("Segoe UI", 12), text_color="#9AA3B5")
         self.stat.pack(fill="x", padx=16)
 
@@ -66,9 +77,22 @@ class CardStudy:
         self.cv.bind("<Configure>", lambda e: self.render())
 
         self.cur, self.back, self.anim = None, False, None
+        c0 = self.opts.get("cat", ALL)
+        for k, b in self.chip_btns.items():
+            b.configure(fg_color=CAT_COLOR.get(k, "#3949AB") if k == c0 else "#2A2F45",
+                        text_color="#101218" if k == c0 else "#ECEFF4")
         self.hist, self.hpos = [], -1
         self.test_opts, self.test_done = [], None
         self.bound = False
+
+    def set_cat(self, c):
+        self.cat.set(c)
+        self._opt("cat", c)
+        for k, b in getattr(self, "chip_btns", {}).items():
+            b.configure(fg_color=CAT_COLOR.get(k, "#3949AB") if k == c else "#2A2F45",
+                        text_color="#101218" if k == c else "#ECEFF4")
+        self.hist, self.hpos = [], -1
+        self.next(fresh=True)
 
     def _opt(self, k, v):
         self.opts[k] = v
@@ -118,19 +142,29 @@ class CardStudy:
         return [w for w in WORDS if w["cat"] == c]
 
     def _pick(self):
+        """Sıradaki kart: önce vadesi gelen tekrarlar, sonra yeni kelimeler (sırayla), sonra serbest tekrar.
+        Şu anki ve son görülen kartlar tekrar seçilmez -> ▶ her zaman yeni karta geçer."""
         d = self.store.d
         pool, srs, now = self.pool(), d["srs"], time.time()
         if not pool:
             return None
-        due = sorted([w for w in pool if w["he"] in srs and srs[w["he"]]["due"] <= now], key=lambda w: srs[w["he"]]["due"])
-        due = [w for w in due if not self.cur or w["he"] != self.cur["he"]] or due
+        recent = {w["he"] for w in self.hist[-min(len(pool) - 1, 12):]} if len(pool) > 1 else set()
+        fresh = [w for w in pool if w["he"] not in recent] or [w for w in pool if not self.cur or w["he"] != self.cur["he"]] or pool
+        due = sorted([w for w in fresh if w["he"] in srs and srs[w["he"]]["due"] <= now], key=lambda w: srs[w["he"]]["due"])
         if due:
             return due[0]
-        new = [w for w in pool if w["he"] not in srs]
+        new = [w for w in fresh if w["he"] not in srs]
         if new and d["new_today"].get(today(), 0) < DAILY_NEW:
-            return new[0] if self.cat.get() != ALL else random.choice(new[:40])
-        others = [w for w in pool if not self.cur or w["he"] != self.cur["he"]] or pool
-        return random.choice(others)
+            if self.cat.get() == ALL:
+                return random.choice(new[:40])
+            # kategori sırasında, şu anki kelimeden sonraki ilk yeni kelime
+            if self.cur and self.cur in pool:
+                i = pool.index(self.cur)
+                after = [w for w in pool[i + 1:] + pool[:i] if w in new]
+                if after:
+                    return after[0]
+            return new[0]
+        return random.choice(fresh)
 
     def _set(self, w):
         self.cur = w
@@ -278,7 +312,8 @@ class CardStudy:
                            font=("Segoe UI", 16), fill="#9AA3B5", justify="center")
             return
         # kart boyutu ekrana göre; tüm yazılar kartla orantılı büyür
-        cw = int(min(W - 200, 980)); ch = int(min(H - 110, 600))
+        strip = 96 if H > 520 else 0                     # alttaki küçük kartlar şeridi
+        cw = int(min(W - 200, 980)); ch = int(min(H - 40 - strip, 600))
         self.k = k = max(0.75, min(1.9, ch / 420))
         F = lambda s, *st: ("Segoe UI", max(8, int(s * k)), *st)
         FS = lambda s: ("Segoe UI Semibold", max(10, int(s * k)))
@@ -310,6 +345,8 @@ class CardStudy:
         self._btn(x0 - int(70 * k), y0 + ch // 2 - int(28 * k), int(54 * k), int(56 * k), "◀", "#22263A", self.prev, F(16), "prev")
         self._btn(x0 + cw + int(16 * k), y0 + ch // 2 - int(28 * k), int(54 * k), int(56 * k), "▶", "#22263A", self.next, F(16), "next")
         cv.tag_bind("card", "<Button-1>", lambda e: self.flip())
+        if strip:
+            self._strip(W, y0 + ch + 22, w)
         img = self._image(w)
         top = y0 + int(70 * k)
 
@@ -379,6 +416,42 @@ class CardStudy:
             self._btn(bx, by, bw, bh2, "✗ Bilemedim  1", "#6D2E3A", lambda: self.answer(0), F(13, "bold"), "a0")
             self._btn(bx + bw + gap, by, bw, bh2, "~ Zor  2", "#6B5A2A", lambda: self.answer(1), F(13, "bold"), "a1")
             self._btn(bx + 2 * (bw + gap), by, bw, bh2, "✓ Bildim  3", "#2E6B45", lambda: self.answer(2), F(13, "bold"), "a2")
+
+    def _strip(self, W, y, w):
+        """Alttaki küçük kartlar: aynı kategoriden sıradaki kelimeler. Tıkla -> büyük kartta aç."""
+        cv = self.cv
+        pool = self.pool()
+        if len(pool) < 2:
+            return
+        i = pool.index(w) if w in pool else 0
+        items = [pool[(i + k) % len(pool)] for k in range(-3, 6) if len(pool) > 1][:9]
+        mw, mh, gap = 138, 70, 10
+        n = min(len(items), max(3, (W - 40) // (mw + gap)))
+        items = items[:n]
+        x = (W - (n * mw + (n - 1) * gap)) // 2
+        srs = self.store.d["srs"]
+        for k, it in enumerate(items):
+            cur = it is w
+            fill = "#2E3560" if cur else "#1E2238"
+            tag = f"mini{k}"
+            self._rrect(x, y, x + mw, y + mh, 12, fill=fill, outline=CAT_COLOR.get(it.get("cat"), "#5C6BC0") if cur else "#2F3550",
+                        width=2 if cur else 1, tags=(tag,))
+            cv.create_text(x + mw / 2, y + 22, text=it["he"], font=("Segoe UI Semibold", 17), fill="#F5F7FA", tags=(tag,))
+            cv.create_text(x + mw / 2, y + 50, text=it["tr"].split(";")[0][:18], font=("Segoe UI", 10), fill="#FFD54F",
+                           tags=(tag,))
+            st = srs.get(it["he"])
+            if st:
+                cv.create_text(x + mw - 8, y + 8, text="●" * min(3, 1 + st["box"] // 2), font=("Segoe UI", 7),
+                               fill="#81C784", anchor="ne", tags=(tag,))
+            cv.tag_bind(tag, "<Button-1>", lambda e, it=it: self._goto(it))
+            cv.tag_bind(tag, "<Enter>", lambda e: cv.configure(cursor="hand2"))
+            cv.tag_bind(tag, "<Leave>", lambda e: cv.configure(cursor=""))
+            x += mw + gap
+
+    def _goto(self, it):
+        self.hist = self.hist[: self.hpos + 1] + [it]
+        self.hpos = len(self.hist) - 1
+        self._set(it)
 
     def _pick_opt(self, i):
         if self.test_done is not None:
