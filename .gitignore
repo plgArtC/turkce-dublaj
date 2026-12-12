@@ -1,0 +1,9 @@
+venv/
+__pycache__/
+*.pyc
+ayarlar.json
+ogrenme.json
+ogrenme.json.tmp
+hata_log.txt
+*.log
+resim/*.png
