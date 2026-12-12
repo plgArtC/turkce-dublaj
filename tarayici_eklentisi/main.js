@@ -1,5 +1,6 @@
 // Sayfanın içinde çalışır: YouTube oynatıcısının kendi altyazısını yakalar (en hızlı ve en sağlam yol).
 (function () {
+  if (window.__tdMain) return; window.__tdMain = 1;
   const post = o => window.postMessage(Object.assign({ __td: 1 }, o), "*");
   const isTD = u => typeof u === "string" && u.indexOf("/api/timedtext") !== -1;
   const vidOf = u => { const m = /[?&]v=([\w-]{11})/.exec(u); return m ? m[1] : null; };

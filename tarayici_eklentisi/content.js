@@ -1,5 +1,8 @@
 // Köprü: sayfa <-> program. Sadece bu bilgisayardaki programa (127.0.0.1) bilgi gider.
 (function () {
+  // eklenti yeniden yüklenince eski betik ölür; canlı bir kopya varsa ikinciyi çalıştırma
+  if (window.__tdAlive && window.__tdAlive()) return;
+  window.__tdAlive = () => { try { return !!(chrome.runtime && chrome.runtime.id); } catch (e) { return false; } };
   function vidFromUrl() {
     const u = new URL(location.href);
     if (u.pathname === "/watch") return u.searchParams.get("v");

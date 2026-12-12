@@ -11,3 +11,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     .then(t => { if (t === "need_subs" && sender.tab) chrome.tabs.sendMessage(sender.tab.id, { needSubs: true }).catch(() => {}); })
     .catch(() => {});
 });
+
+// Eklenti güncellenince / tarayıcı açılınca: açık YouTube sekmelerine betikleri yeniden yükle
+// (eskiden sekmeyi F5 ile yenilemek gerekiyordu; artık gerekmiyor)
+async function reinject() {
+  try {
+    const tabs = await chrome.tabs.query({ url: ["*://www.youtube.com/*", "*://m.youtube.com/*"] });
+    for (const t of tabs) {
+      chrome.scripting.executeScript({ target: { tabId: t.id }, files: ["content.js"] }).catch(() => {});
+      chrome.scripting.executeScript({ target: { tabId: t.id }, files: ["main.js"], world: "MAIN" }).catch(() => {});
+    }
+  } catch (e) {}
+}
+chrome.runtime.onInstalled.addListener(reinject);
+chrome.runtime.onStartup.addListener(reinject);
