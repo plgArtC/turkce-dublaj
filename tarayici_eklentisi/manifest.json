@@ -1,0 +1,48 @@
+{
+  "manifest_version": 3,
+  "name": "Türkçe Dublaj Köprüsü",
+  "version": "1.2",
+  "description": "YouTube altyazısı/saniyesi ve tıklanan kelimenin İbranicesi için bilgisayardaki Türkçe Dublaj programıyla konuşur.",
+  "permissions": [],
+  "host_permissions": [
+    "http://127.0.0.1:47321/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://www.youtube.com/*",
+        "*://m.youtube.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "*://www.youtube.com/*",
+        "*://m.youtube.com/*"
+      ],
+      "js": [
+        "main.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "word.js"
+      ],
+      "css": [
+        "word.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}
