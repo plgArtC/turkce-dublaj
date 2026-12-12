@@ -1,0 +1,854 @@
+# -*- coding: utf-8 -*-
+"""
+YouTube altyazı modu: Brave eklentisi video no + oynatma saniyesini bildirir,
+program altyazıyı çeker, Türkçeye çevirir, ÖNCEDEN seslendirir ve
+her cümleyi videoda başladığı anda okur (bekleme yok).
+"""
+import json, re, time, threading, asyncio, html
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import numpy as np
+from dil import NATIVE, LEARN, LEARN_SCRIPT, NATIVE_VOICE_MALE, NATIVE_VOICE_FEMALE, LEARN_VOICE_MALE, LEARN_VOICE_FEMALE
+import requests
+
+PORT = 47321
+import os, traceback
+LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hata_log.txt")
+
+def log(msg):
+    """Tanı günlüğü: program klasöründeki hata_log.txt (sorun çözmek için)"""
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%H:%M:%S ") + str(msg) + "\n")
+    except Exception:
+        pass
+TTS_SR = 24000
+
+# ------------------------------------------------------------------ altyazı çekme
+SPK = re.compile(r"(?:speaker|konuşmacı|speaker_)\s*(\d+)\s*:", re.I)
+NOISE = re.compile(r"(?:speaker|konuşmacı)\s*\d+\s*:|\[[^\]]*\]|\([^)]*(music|müzik|applause|alkış|laughter|kahkaha)[^)]*\)|♪+|>>+", re.I)
+
+def _clean(t):
+    t = html.unescape(t.replace("\n", " "))
+    t = NOISE.sub(" ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+def _pick_lang_order(src_pref):
+    if src_pref == "İngilizce":
+        return ["en"]
+    if src_pref == "İbranice":
+        return ["he", "iw"]
+    return ["en", "he", "iw"]
+
+def fetch_with_api(vid, src_pref):
+    """youtube-transcript-api ile. Dönüş: (snippets, açıklama, zaten_türkçe)"""
+    from youtube_transcript_api import YouTubeTranscriptApi
+    ytt = YouTubeTranscriptApi()
+    tl = list(ytt.list(vid))
+    if not tl:
+        raise RuntimeError("altyazı yok")
+    def code(t): return t.language_code.split("-")[0].lower()
+    # videonun KONUŞULAN dili = otomatik (asr) altyazının dili. Türkçe altyazı sadece video gerçekten Türkçeyse kullanılır
+    spoken = next((code(t) for t in tl if t.is_generated), None)
+    if spoken == "tr" or (spoken is None and all(code(t) == "tr" for t in tl)):
+        trs = sorted([t for t in tl if code(t) == "tr"], key=lambda t: t.is_generated)
+        t = trs[0]
+        return [(s.start, s.duration, s.text) for s in t.fetch()], "Türkçe altyazı", True
+    order = _pick_lang_order(src_pref)
+    if spoken and spoken not in order and spoken != "tr":
+        order = order + [spoken]
+    cands = [t for t in tl if code(t) in order]
+    cands.sort(key=lambda t: (t.is_generated, order.index(code(t))))
+    if not cands:
+        cands = sorted(tl, key=lambda t: t.is_generated)
+    t = cands[0]
+    kind = "otomatik" if t.is_generated else "elle yazılmış"
+    return [(s.start, s.duration, s.text) for s in t.fetch()], f"{t.language} ({kind}) altyazı", code(t) == "tr"
+
+def fetch_with_ytdlp(vid, src_pref):
+    import yt_dlp
+    opts = {"skip_download": True, "quiet": True, "no_warnings": True}
+    with yt_dlp.YoutubeDL(opts) as y:
+        info = y.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+    subs, auto = info.get("subtitles") or {}, info.get("automatic_captions") or {}
+    def get(d, lang):
+        keys = [k for k in d if k == lang] + [k for k in d if k.split("-")[0].lower() == lang and k != lang]
+        for k in keys:
+            for f in d[k]:
+                if f.get("ext") == "json3":
+                    return f["url"]
+        return None
+    url, label, is_tr = None, "", False
+    spoken = (info.get("language") or "").split("-")[0].lower()
+    if get(subs, "tr") and spoken in ("tr", ""):
+        url, label, is_tr = get(subs, "tr"), "YouTube Türkçe altyazı", True
+    else:
+        for lang in _pick_lang_order(src_pref):
+            if get(subs, lang):
+                url, label = get(subs, lang), f"{lang} (elle yazılmış) altyazı"; break
+        if not url:
+            for lang in _pick_lang_order(src_pref):
+                u = auto.get(f"{lang}-orig") and get(auto, f"{lang}-orig") or (lang in auto and get({lang: auto[lang]}, lang))
+                if u:
+                    url, label = u, f"{lang} (otomatik) altyazı"; break
+    if not url and ("tr-orig" in auto or ("tr" in auto and spoken == "tr")):
+        u = auto.get("tr-orig") and get(auto, "tr-orig") or get({"tr": auto["tr"]}, "tr")
+        if u:
+            url, label, is_tr = u, "tr (otomatik) altyazı", True
+    if not url:
+        raise RuntimeError("altyazı yok")
+    j = requests.get(url, timeout=15).json()
+    out = []
+    for ev in j.get("events", []):
+        segs = ev.get("segs")
+        if not segs:
+            continue
+        txt = "".join(s.get("utf8", "") for s in segs)
+        if txt.strip():
+            out.append((ev.get("tStartMs", 0) / 1000, ev.get("dDurationMs", 0) / 1000, txt))
+    return out, label, is_tr
+
+def group_sentences(snips):
+    """Parça parça altyazıyı okunabilir cümlelere birleştirir."""
+    snips = sorted(snips, key=lambda x: x[0])
+    items = []
+    for i, (st, du, tx) in enumerate(snips):
+        m = SPK.search(tx)
+        spk = int(m.group(1)) if m else None
+        tx = _clean(tx)
+        if not tx:
+            continue
+        end = st + max(du, 0.3)
+        if i + 1 < len(snips):
+            end = min(end, max(snips[i + 1][0], st + 0.3))
+        items.append([st, end, tx, spk])
+    groups, cur = [], None
+    last_spk = None
+    for st, en, tx, spk in items:
+        if spk is not None and cur and spk != last_spk:   # yeni konuşmacı -> yeni cümle
+            groups.append(cur); cur = None
+        if spk is not None:
+            last_spk = spk
+        if cur:
+            gap = st - cur[1]
+            long_ = cur[1] - cur[0]
+            ends = re.search(r"[.!?…:]$|[.!?]\"$", cur[2]) is not None
+            if gap > 0.8 or long_ > 7.5 or (ends and long_ > 1.2):
+                groups.append(cur); cur = None
+        if cur is None:
+            cur = [st, en, tx, last_spk]
+        else:
+            cur[1] = max(cur[1], en)
+            cur[2] = cur[2] + " " + tx
+    if cur:
+        groups.append(cur)
+    return [{"start": g[0], "end": g[1], "src": g[2], "tr": None, "spk": g[3]} for g in groups]
+
+def translate_all(http, groups, sl, tl=None):
+    tl = tl or NATIVE
+    """Toplu çeviri (paket paket), satır sayısı tutmazsa tek tek."""
+    def gtx1(text):
+        r = http.get("https://translate.googleapis.com/translate_a/single",
+                     params={"client": "gtx", "sl": sl, "tl": tl, "dt": "t", "q": text}, timeout=15)
+        if r.status_code != 200:
+            raise RuntimeError(f"google gtx HTTP {r.status_code}")
+        return "".join(p[0] for p in r.json()[0] if p and p[0])
+    def gtx2(text):   # yedek uç nokta
+        r = http.get("https://clients5.google.com/translate_a/t",
+                     params={"client": "dict-chrome-ex", "sl": sl, "tl": tl, "q": text}, timeout=15)
+        if r.status_code != 200:
+            raise RuntimeError(f"google t HTTP {r.status_code}")
+        j = r.json()
+        x = j[0] if isinstance(j, list) else j
+        if isinstance(x, list):
+            x = x[0]
+        if isinstance(x, dict):
+            x = x.get("trans") or ""
+        return str(x)
+    def gtx(text):
+        try:
+            return gtx1(text)
+        except Exception as e:
+            log(f"ÇEVİRİ hata (gtx): {e} — yedek deneniyor")
+            return gtx2(text)
+    i = 0
+    while i < len(groups):
+        batch, size = [], 0
+        while i + len(batch) < len(groups) and size < 1500 and len(batch) < 40:
+            t = groups[i + len(batch)]["src"]; batch.append(t); size += len(t) + 1
+        try:
+            out = gtx("\n".join(batch)).split("\n")
+        except Exception:
+            out = []
+        if len(out) == len(batch):
+            for k, t in enumerate(out):
+                groups[i + k]["tr"] = t.strip()
+        else:
+            for k, t in enumerate(batch):
+                try:
+                    groups[i + k]["tr"] = gtx(t).strip()
+                except Exception:
+                    groups[i + k]["tr"] = None
+        i += len(batch)
+    bad = sum(1 for g in groups if not g.get("tr"))
+    log(f"ÇEVİRİ: {len(groups)} cümle, {bad} tanesi çevrilemedi ({sl}->{tl})")
+
+def trim_silence(a, thr=0.01):
+    idx = np.where(np.abs(a) > thr)[0]
+    if len(idx) == 0:
+        return a
+    return a[max(0, idx[0] - 240): min(len(a), idx[-1] + 2400)]
+
+# ------------------------------------------------------------------ yerel sunucu (eklentiden gelen bilgi)
+class _H(BaseHTTPRequestHandler):
+    owner = None
+    def log_message(self, *a): pass
+    def _ok(self, body=b"ok"):
+        self.send_response(200)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Access-Control-Allow-Headers", "content-type")
+        self.end_headers(); self.wfile.write(body)
+    def do_OPTIONS(self): self._ok(b"")
+    def do_GET(self): self._ok(b"turkce-dublaj")
+    def do_POST(self):
+        reply = b"ok"
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            data = json.loads(self.rfile.read(n))
+            if self.path.startswith("/subs"):
+                log(f"SUBS gelen: vid={data.get('vid')} spoken={data.get('spoken')} none={data.get('none')} "
+                    f"len={len(data.get('body') or '')} url={str(data.get('url'))[:90]}")
+                self.owner.on_subs(data)
+            elif self.path.startswith("/word_add"):
+                reply = json.dumps(self.owner.on_word_add(data), ensure_ascii=False).encode("utf-8")
+            elif self.path.startswith("/word"):
+                reply = json.dumps(self.owner.on_word(data), ensure_ascii=False).encode("utf-8")
+            else:
+                if self.owner.on_state(data):
+                    reply = b"need_subs"
+        except Exception:
+            log("HATA do_POST " + self.path + "\n" + traceback.format_exc())
+        self._ok(reply)
+
+TR_WORDS = {"ve", "bir", "bu", "ile", "için", "ne", "nasıl", "neden", "çok", "en", "da", "de", "mi", "mı", "ama",
+            "gibi", "olan", "daha", "her", "şey", "ben", "sen", "biz", "yeni", "türkçe", "bölüm"}
+
+def looks_turkish(text):
+    """Başlık/metin Türkçe mi? (ğışçöü harfleri ya da sık Türkçe kelimeler)"""
+    t = (text or "").lower()
+    if re.search(r"[ğış]", t):
+        return True
+    words = set(re.findall(r"[a-zçğıöşü]+", t))
+    return len(words & TR_WORDS) >= 2 or (len(re.findall(r"[çöü]", t)) >= 2)
+
+def parse_caption_body(body):
+    """Oynatıcının indirdiği altyazı (json3 ya da xml) -> [(start, dur, text)]"""
+    body = body.strip()
+    out = []
+    if body.startswith("{"):
+        j = json.loads(body)
+        for ev in j.get("events", []):
+            segs = ev.get("segs")
+            if not segs:
+                continue
+            txt = "".join(x.get("utf8", "") for x in segs)
+            if txt.strip():
+                out.append((ev.get("tStartMs", 0) / 1000, ev.get("dDurationMs", 0) / 1000, txt))
+        return out
+    for m in re.finditer(r'<text start="([\d.]+)"(?: dur="([\d.]+)")?[^>]*>(.*?)</text>', body, re.S):
+        out.append((float(m.group(1)), float(m.group(2) or 2), re.sub(r"<[^>]+>", "", m.group(3))))
+    if not out:
+        for m in re.finditer(r'<p t="(\d+)"(?: d="(\d+)")?[^>]*>(.*?)</p>', body, re.S):
+            out.append((int(m.group(1)) / 1000, int(m.group(2) or 2000) / 1000, re.sub(r"<[^>]+>", "", m.group(3))))
+    return out
+
+# ------------------------------------------------------------------ ana sınıf
+class YTDubber:
+    def __init__(self, app, engine):
+        self.app, self.eng = app, engine
+        self.http = requests.Session()
+        self.lock = threading.Lock()
+        self.st = None            # son durum
+        self.st_time = 0.0
+        self.vid = None
+        self.groups = None        # cümleler
+        self.audio = {}           # idx -> np.array
+        self.idx = 0
+        self.play_until = 0.0
+        self.playing_idx = None
+        self.loading = False
+        self.label = ""
+        self.last_expected = None
+        self.gen = 0              # video değişince artar
+        self.raw = {}             # vid -> (snips, label, is_tr)  (eklentiden gelen altyazılar)
+        self.nosubs = set()
+        self.failed = set()
+        self.last_need = 0.0
+        _H.owner = self
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", PORT), _H)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+        except Exception as e:
+            app.log_sys(f"Eklenti bağlantı noktası açılamadı: {e}")
+        self.hb = {}            # her işçinin son nefes zamanı
+        self.progress = {}
+        self.workers = {}
+        for name, fn in (("çalma", self._tick_loop), ("ses", self._synth_loop), ("plan", self._ui_loop),
+                         ("çeviri", self._translate_loop)):
+            self._spawn(name, fn)
+        threading.Thread(target=self._supervisor, daemon=True).start()
+
+    # --- eklentiden
+    def on_state(self, s):
+        """Eklentiden saniyede 4 kez gelir. True dönerse eklenti altyazıyı tekrar yollar."""
+        now = time.time()
+        prev = prev_t = None
+        with self.lock:
+            # birden çok YouTube sekmesi varsa: oynayan sekme önceliklidir
+            if (self.st and s.get("vid") != self.st.get("vid") and (s.get("paused") or s.get("hidden"))
+                    and not self.st.get("paused") and now - self.st_time < 1.5):
+                return False
+            self.st, self.st_time = s, now
+            prev, prev_t = getattr(self, "_prev", (None, 0))
+            self._prev = (s, now)
+        vid = s.get("vid")
+        if vid and vid != self.vid:
+            log(f"VIDEO değişti: {self.vid} -> {vid}  başlık={s.get('title','')[:60]}  running={self.eng.running}")
+            self.vid = vid
+            self._reset_video()
+            self._begin(vid)
+            if vid in self.raw:
+                self._use_raw(vid)
+        elif vid and self.vs(vid).get("fb"):
+            # kendi çevirisine düşmüştük: sayfa yenilendi ya da ileri/geri sarıldıysa YouTube altyazısını yeniden dene
+            jumped = False
+            if prev and prev.get("vid") == vid and not prev.get("paused"):
+                exp = float(prev.get("t", 0)) + (now - prev_t) * float(prev.get("rate") or 1)
+                jumped = abs(float(s.get("t", 0)) - exp) > 2.5
+            if s.get("boot") or jumped:
+                self.app.log_sys("Sayfa yenilendi / video sarıldı — YouTube altyazısı yeniden deneniyor.")
+                self._begin(vid)
+        if (vid and self._wanted() and self.groups is None and not self._busy()
+                and vid not in self.raw and vid not in self.nosubs and now - self.last_need > 1):
+            self.last_need = now
+            return True
+        return False
+
+    # --- AŞAMA 0: denetçi — işçiler çalışıyor mu, iş akıyor mu? Ölen işçiyi yeniden başlatır, durumu gösterir
+    def _spawn(self, name, fn):
+        th = threading.Thread(target=fn, daemon=True, name=name)
+        th.start()
+        self.workers[name] = (th, fn)
+
+    def _supervisor(self):
+        last_warn = {}
+        while True:
+            time.sleep(1.0)
+            try:
+                for name, (th, fn) in list(self.workers.items()):
+                    if not th.is_alive():
+                        log(f"DENETÇİ: '{name}' işçisi durmuştu, yeniden başlatıldı")
+                        self._spawn(name, fn)
+                g = self.groups
+                if not g or not self.eng.running or not self.eng.yt_active:
+                    continue
+                t, paused, _ = self.video_time()
+                if paused or t is None:
+                    continue
+                nxt = next((x for x in g[self.idx:] if x["start"] >= t), None)
+                # darboğaz tespiti: yaklaşan cümle hazır değilse hangi aşamada takıldığını yaz
+                if nxt and nxt["start"] - t < 2:
+                    i = g.index(nxt)
+                    stage = None
+                    if not nxt.get("tr"):
+                        stage = "çeviri"
+                    elif i not in self.audio:
+                        stage = "ses"
+                    if stage and time.time() - last_warn.get(stage, 0) > 10:
+                        last_warn[stage] = time.time()
+                        log(f"DENETÇİ: yaklaşan cümle #{i} '{stage}' aşamasında bekliyor (t={t:.1f})")
+                n = len(g)
+                self.stage_text = (f"altyazı ✓ {n}  ·  çeviri {sum(1 for x in g if x.get('tr'))}/{n}  ·  "
+                                   f"ses hazır {sum(1 for k in self.audio if k >= self.idx)}  ·  çalma ✓")
+            except Exception:
+                log("HATA denetçi\n" + traceback.format_exc())
+
+    # --- tarayıcıda tıklanan kelime: İbranice bilgi kutusu + öğreticiye ekleme
+    def on_word(self, d):
+        text = (d.get("text") or "").strip()[:80]
+        if not text:
+            return {}
+        if not hasattr(self, "_wcache"):
+            self._wcache = {}
+        if text in self._wcache:
+            return self._wcache[text]
+        L = self.app.learner
+        try:
+            if re.search(LEARN_SCRIPT, text):
+                tr, _, rm = L._gtx(text, LEARN, NATIVE, rm=True)
+                out = {"he": text, "rm": rm, "tr": tr, "src": text}
+            else:
+                he, rm, _ = L._gtx(text, "auto", LEARN, rm=True)
+                tr = L._gtx(text, "auto", NATIVE)[0]
+                out = {"he": he, "rm": rm, "tr": tr, "src": text}
+            try:
+                from sozluk import LEX
+                e = LEX.get(out["he"])
+                if e:
+                    out["rm"] = e["rm"]; out["root"] = e["root"]
+            except Exception:
+                pass
+        except Exception as e:
+            out = {"error": str(e)}
+        self._wcache[text] = out
+        if out.get("he"):
+            L.say(out["he"]) if self.app.cfg.get("click_say", True) else None
+        return out
+
+    def on_word_add(self, d):
+        info = self.on_word(d)
+        if info.get("he"):
+            self.app.post(lambda: self.app.study.add_screen_word(info))
+            return {"ok": True}
+        return {"ok": False}
+
+    # --- altyazı alma planı: 0 sn eklentiden iste -> 4 sn internetten dene -> 9 sn tekrar iste+dene -> 15 sn olmazsa kendi çevirisi
+    def vs(self, vid):
+        if not hasattr(self, "_vs"):
+            self._vs = {}
+        return self._vs.setdefault(vid, {"t0": time.time(), "round": 0, "fb": False})
+
+    def _begin(self, vid):
+        self.vs(vid).update({"t0": time.time(), "round": 0, "fb": False})
+        self.nosubs.discard(vid); self.failed.discard(vid)
+        self.last_need = 0
+        self.app.status("YouTube altyazısı alınıyor…")
+
+    def recover(self, reason="elle"):
+        """Kendini toparla: mevcut sekmeyi/videoyu baştan anla, altyazıyı yeniden iste."""
+        v = self.vid
+        log(f"TOPARLAN ({reason}): vid={v} running={self.eng.running} groups={self.groups is not None} "
+            f"raw={list(self.raw)[-3:]} st_age={time.time() - self.st_time:.1f}s")
+        self._stop_audio()
+        if v:
+            self.raw.pop(v, None)
+            self.nosubs.discard(v); self.failed.discard(v)
+        self._reset_video()
+        self.loading = False
+        self.eng.yt_active = False
+        if v:
+            self._begin(v)
+        self.app.log_sys(f"Toparlanıyor ({reason}) — sekme yeniden algılanıyor, YouTube altyazısı baştan isteniyor…")
+        try:
+            self.app.post(self.app.refresh_windows)
+        except Exception:
+            pass
+
+    def _consistency(self):
+        """Yanlış dil yolundaysak (ör. İngilizce videoya İbranice okuma) kendiliğinden toparlan."""
+        g, v = self.groups, self.vid
+        if not g or not v or getattr(self, "_checked", None) == (v, self.gen):
+            return
+        self._checked = (v, self.gen)
+        title = (self.st or {}).get("title", "")
+        he_mode = any(x.get("lang") == "he" for x in g[:5])
+        if he_mode and title and not looks_turkish(title):
+            self.recover("video Türkçe görünmüyor, İbranice yerine Türkçe dublaja dönülüyor")
+
+    def _plan_tick(self):
+        try:
+            self._consistency()
+        except Exception:
+            pass
+        v = self.vid
+        if v and self._wanted() and self.groups is None and v in self.raw and not self._busy():
+            self._use_raw(v)            # altyazı elde ama işlenmemiş (ör. önceki video meşguldü) -> hemen işle
+            return
+        if not v or not self._wanted() or self.groups is not None or v in self.raw or v in self.nosubs:
+            return
+        st = self.vs(v)
+        if st["fb"]:
+            return
+        el = time.time() - st["t0"]
+        if el > 4 and st["round"] == 0:
+            st["round"] = 1
+            threading.Thread(target=self._fallback, args=(v, self.gen), daemon=True).start()
+        elif el > 9 and st["round"] == 1:
+            st["round"] = 2
+            self.last_need = 0                                   # eklentiden bir kez daha iste
+            self.app.status("YouTube altyazısı tekrar isteniyor…")
+            threading.Thread(target=self._fallback, args=(v, self.gen), daemon=True).start()
+        elif el > 15 and st["round"] == 2:
+            log(f"PLAN: {v} için altyazı gelmedi -> anlık çeviri")
+            st["fb"] = True
+            self.label = "YouTube altyazısı alınamadı → anlık çeviri"
+            self.app.log_sys("YouTube altyazısı gelmedi, anlık (dinleyerek) çeviriye geçildi. "
+                             "Videoyu sararsan ya da sayfayı yenilersen tekrar denenecek.")
+
+    def _wanted(self):
+        return self.eng.running and self.app.cfg.get("mode", "Otomatik") == "Otomatik"
+
+    def on_subs(self, d):
+        """Eklenti, YouTube'un kendi oynatıcısının indirdiği altyazıyı yolladı (en hızlı yol)."""
+        vid = d.get("vid")
+        if not vid:
+            m = re.search(r"[?&]v=([\w-]{11})", d.get("url", ""))
+            vid = m.group(1) if m else None
+        if not vid:
+            return
+        if d.get("none"):
+            self.nosubs.add(vid)
+            if vid == self.vid and self.groups is None:
+                self.label = "bu videoda altyazı yok → dinleme modu"
+                self.app.log_sys("Bu videoda altyazı yok. Dinleyerek çeviri devam ediyor.")
+            return
+        body = d.get("body") or ""
+        try:
+            snips = parse_caption_body(body)
+        except Exception:
+            snips = []
+        if not snips or vid in self.raw:
+            return
+        url = d.get("url", "")
+        lang = (re.search(r"[?&]lang=([\w-]+)", url) or [None, "?"])[1]
+        asr = "kind=asr" in url
+        spoken = (d.get("spoken") or "").split("-")[0].lower()
+        title = (self.st or {}).get("title", "") if (self.st or {}).get("vid") == vid else ""
+        is_tr = lang.split("-")[0] == "tr" and "tlang=" not in url and (
+            spoken == "tr" or (spoken == "" and looks_turkish(title)))
+        self.raw[vid] = (snips, f"{lang} ({'otomatik' if asr else 'elle yazılmış'}) altyazı", is_tr)
+        if vid == self.vid and self.groups is None:
+            self._use_raw(vid)
+
+    def _busy(self):
+        # eski videonun işlenmesi yeni videoyu engellemesin: sadece AYNI video için meşgul say
+        return self.loading and getattr(self, "loading_gen", None) == self.gen
+
+    def _use_raw(self, vid):
+        if self._wanted() and not self._busy():
+            snips, label, is_tr = self.raw[vid]
+            threading.Thread(target=self._process, args=(vid, self.gen, snips, label, is_tr), daemon=True).start()
+
+    def _reset_video(self):
+        self.gen += 1
+        self.groups, self.audio, self.idx = None, {}, 0
+        self.label = ""
+        self._stop_audio()
+
+    def covers_current(self):
+        """YouTube altyazısı şu anki videoyu karşılıyor mu (ya da karşılamak üzere mi)?"""
+        v = self.vid
+        if not v or v in self.nosubs:
+            return False
+        if self.groups is not None:
+            return time.time() - self.st_time < 90
+        if self.vs(v).get("fb"):
+            return False
+        if self.app.cfg.get("yt_priority", True):
+            # öncelik YouTube altyazısında: altyazı planı bitene kadar (en fazla ~15 sn) dinlemeye düşme
+            return time.time() - self.st_time < 90
+        return self.connected()
+
+    def connected(self):
+        return time.time() - self.st_time < 3
+
+    def video_time(self):
+        with self.lock:
+            s, t0 = self.st, self.st_time
+        if not s:
+            return None, True, 1.0
+        rate = float(s.get("rate") or 1.0)
+        paused = bool(s.get("paused")) or bool(s.get("ad"))
+        t = float(s.get("t", 0))
+        if not paused:
+            t += (time.time() - t0) * rate
+        return t, paused, rate
+
+    # --- altyazı yükleme
+    def start_session(self):
+        if not self.vid or self.groups is not None or self._busy():
+            return
+        if self.vid in self.raw:
+            self._use_raw(self.vid)
+        else:
+            self._begin(self.vid)
+
+    def _fallback(self, vid, gen):
+        """Eklenti altyazı yollamazsa internetten kendimiz çekeriz (plan tarafından çağrılır)."""
+        if gen != self.gen or vid in self.raw or self.groups is not None:
+            return
+        self.app.status("YouTube altyazısı internetten çekiliyor…")
+        src = self.app.cfg.get("src_lang", "Otomatik")
+        err = None
+        for fn in (fetch_with_api, fetch_with_ytdlp):
+            if gen != self.gen or vid in self.raw:
+                return
+            try:
+                snips, label, is_tr = fn(vid, src)
+                if snips and vid not in self.raw:
+                    self.raw[vid] = (snips, label, is_tr)
+                    if gen == self.gen:
+                        self._use_raw(vid)
+                    return
+            except Exception as e:
+                err = e
+        if err is not None and gen == self.gen:
+            self.app.status(f"İnternetten altyazı alınamadı ({str(err)[:60]}) — eklenti bekleniyor…")
+
+    def _process(self, vid, gen, snips, label, is_tr):
+        """AŞAMA 2: altyazıyı cümlelere böl ve hemen yayına al. Çeviri / ses / çalma ayrı işçilerde, hazır oldukça."""
+        log(f"İŞLE: vid={vid} gen={gen}/{self.gen} label={label} is_tr={is_tr} parça={len(snips)}")
+        self.loading = True
+        self.loading_gen = gen
+        try:
+            src = self.app.cfg.get("src_lang", "Otomatik")
+            groups = group_sentences(snips)
+            if is_tr and self.app.cfg.get("tr_to_he", True):
+                for g in groups:
+                    g["lang"] = "he"; g["sl"], g["tl"] = NATIVE, LEARN
+                label = f"{label} → İbranice"
+            elif is_tr:
+                for g in groups:
+                    g["tr"] = g["src"]; g["silent"] = True
+            else:
+                sl = {"İngilizce": "en", "İbranice": "iw"}.get(src, "auto")
+                for g in groups:
+                    g["sl"], g["tl"] = sl, NATIVE
+                label = f"{label} → Türkçe"
+            if gen != self.gen:
+                return
+            self.groups = groups
+            self.vs(vid)["fb"] = False
+            self.label = label
+            self.app.log_sys(f"YouTube altyazı modu: {label}, {len(groups)} cümle. Çeviri ve ses, video ilerledikçe hazırlanıyor.")
+            self.app.status(f"YouTube altyazı modu — {label}")
+        finally:
+            self.loading = False
+
+    # --- AŞAMA 3: çeviri işçisi — oynatma noktasına en yakın cümlelerden başlar, sarınca kendini yeniden sıralar
+    def _translate_loop(self):
+        while True:
+            try:
+                self.hb["tr"] = time.time()
+                groups, gen = self.groups, self.gen
+                if not groups or not self.eng.running:
+                    time.sleep(0.2); continue
+                t, _, _ = self.video_time()
+                t = t or 0
+                # öncelik: şu andan itibaren ilerisi; sonra kalanlar (geri sarınca da hazır olsun)
+                ahead = [g for g in groups if g["end"] >= t - 1 and not g.get("tr") and not g.get("silent")]
+                rest = [g for g in groups if not g.get("tr") and not g.get("silent")]
+                todo = (ahead or rest)[:10]
+                if not todo:
+                    time.sleep(0.3); continue
+                by = {}
+                for g in todo:
+                    by.setdefault((g.get("sl", "auto"), g.get("tl", NATIVE)), []).append(g)
+                for (sl, tl), gs in by.items():
+                    translate_all(self.http, gs, sl, tl)
+                    for g in gs:
+                        if not g.get("tr"):
+                            g["fail"] = g.get("fail", 0) + 1
+                            if g["fail"] >= 3:
+                                g["tr"] = g["src"]     # 3 kez olmadıysa aslını oku, takılıp kalma
+                if gen != self.gen:
+                    continue
+                self.progress["tr"] = sum(1 for g in groups if g.get("tr"))
+            except Exception:
+                log("HATA çeviri işçisi\n" + traceback.format_exc())
+                time.sleep(1)
+
+    # --- önceden seslendirme
+    def _synth_loop(self):
+        import edge_tts, miniaudio
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        async def batch(items):
+            return await asyncio.gather(*[make(*it) for it in items], return_exceptions=True)
+        async def one(text, rate, voice, pitch):
+            com = edge_tts.Communicate(text, voice, rate=f"{'+' if rate >= 0 else ''}{int(rate)}%", pitch=pitch)
+            b = bytearray()
+            async for ch in com.stream():
+                if ch["type"] == "audio":
+                    b.extend(ch["data"])
+            pcm = miniaudio.decode(bytes(b), output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=TTS_SR)
+            return trim_silence(np.frombuffer(pcm.samples, np.int16).astype(np.float32) / 32768.0)
+        async def make(i, g, gen, vrate):
+            vm = self.app.cfg.get("voice_mode", "Karakterlere göre")
+            if g.get("silent") or (g.get("lang") == "he" and not self.app.cfg.get("tr_he_voice", True)):
+                if gen == self.gen:
+                    self.audio[i] = np.zeros(int(TTS_SR * 0.05), np.float32)   # sadece altyazı
+                return
+            voice = NATIVE_VOICE_FEMALE if vm == "Hep kadın" else NATIVE_VOICE_MALE
+            pitch = "+0Hz"
+            if vm == "Karakterlere göre" and g.get("spk") is not None:   # altyazıda konuşmacı yazıyorsa her birine farklı ses
+                voice, pitch = [(NATIVE_VOICE_MALE, "+0Hz"), (NATIVE_VOICE_MALE, "-10Hz"), (NATIVE_VOICE_FEMALE, "+0Hz"),
+                                (NATIVE_VOICE_MALE, "+8Hz"), (NATIVE_VOICE_FEMALE, "+8Hz")][g["spk"] % 5]
+            if g.get("lang") == "he":
+                voice, pitch = (LEARN_VOICE_FEMALE if vm == "Hep kadın" else LEARN_VOICE_MALE), "+0Hz"
+                if vm == "Karakterlere göre" and g.get("spk") is not None:
+                    voice = [LEARN_VOICE_MALE, LEARN_VOICE_FEMALE][g["spk"] % 2]
+            base = float(self.app.cfg.get("rate", 15)) + (vrate - 1.0) * 100
+            slot = (self._next_start(i) - g["start"]) / vrate - 0.08
+            a = await one(g["tr"], base, voice, pitch)
+            dur = len(a) / TTS_SR
+            t_now = self.video_time()[0] or 0
+            if slot > 0.4 and dur > slot * 1.05 and g["start"] - t_now > 3:   # zaman varsa: sığmıyorsa hızlandırıp yeniden üret
+                need = (1 + base / 100) * dur / slot
+                newr = min(need * 100 - 100, 90)
+                if newr > base + 3:
+                    a = await one(g["tr"], newr, voice, pitch)
+            if gen == self.gen:
+                self.audio[i] = a
+            if self.app.cfg.get("learn_he") and getattr(self.app, "learner", None):
+                self.app.learner.prefetch(g["src"] if g.get("lang") == "he" else g["tr"])
+        while True:
+            try:
+                if not (self.eng.running and self.eng.yt_active and self.groups):
+                    time.sleep(0.15); continue
+                gen, groups = self.gen, self.groups
+                t, paused, vrate = self.video_time()
+                self.hb["ses"] = time.time()
+                todo = []
+                for i in range(self.idx, len(groups)):
+                    g = groups[i]
+                    if g["start"] > (t or 0) + 40 or len(todo) >= 5:
+                        break
+                    if i not in self.audio and g.get("tr") and g["end"] >= (t or 0) - 0.5:
+                        todo.append(i)
+                if not todo:
+                    time.sleep(0.1); continue
+                res = loop.run_until_complete(batch([(i, groups[i], gen, vrate) for i in todo]))
+                self.progress["ses"] = len(self.audio)
+                log(f"SES üretildi: {todo} -> hata {sum(isinstance(r, Exception) for r in res)}")
+                for r in res:
+                    if isinstance(r, Exception):
+                        log(f"HATA ses: {r!r}")
+                        self.app.log_sys(f"Seslendirme hatası: {r}")
+                        time.sleep(1)
+                        break
+            except Exception as e:
+                log("HATA synth\n" + traceback.format_exc())
+                self.app.log_sys(f"Seslendirme hatası: {e}")
+                time.sleep(1)
+
+    def _next_start(self, i):
+        g = self.groups
+        if i + 1 < len(g):
+            return max(g[i + 1]["start"], g[i]["start"] + 0.5)
+        return g[i]["end"] + 1.5
+
+    # --- zamanlayıcı: her cümleyi videodaki anında çal
+    def _stop_audio(self):
+        try:
+            import sounddevice as sd
+            if self.play_until > time.time():
+                sd.stop()
+        except Exception:
+            pass
+        self.play_until = 0.0
+        self.playing_idx = None
+
+    def _seek_to(self, t):
+        g = self.groups
+        if not g:
+            self.idx = 0; return
+        i = 0
+        while i < len(g) and g[i]["end"] < t:
+            i += 1
+        self.idx = i
+
+    def _tick_loop(self):
+        import sounddevice as sd
+        was_paused = False
+        while True:
+            try:
+                time.sleep(0.03)
+                use = (self.eng.running and self.app.cfg.get("mode", "Otomatik") == "Otomatik"
+                       and self.connected() and self.groups is not None)
+                if use != self.eng.yt_active:
+                    self.eng.yt_active = use
+                    if not use:
+                        self._stop_audio()
+                if not use:
+                    self.last_expected = None
+                    continue
+                t, paused, vrate = self.video_time()
+                now = time.time()
+                # ileri/geri sarma tespiti
+                if self.last_expected is not None and abs(t - self.last_expected) > 1.2:
+                    self._stop_audio()
+                    self._seek_to(t)
+                self.last_expected = t
+                if paused:
+                    if not was_paused:
+                        self._stop_audio()
+                        self.eng.ducker.duck(False)
+                    was_paused = True
+                    continue
+                if was_paused:
+                    was_paused = False
+                    self._seek_to(t)
+                g = self.groups
+                busy = self.play_until > now
+                if not busy:
+                    self.playing_idx = None
+                    if self.eng.ducker.ducked and now - self.play_until > 0.5:
+                        self.eng.ducker.duck(False)
+                # geçmiş cümleleri atla
+                while self.idx < len(g) and (g[self.idx]["end"] < t - 0.2 or
+                                             (g[self.idx]["start"] < t - 2.5 and self.idx not in self.audio)):
+                    self.idx += 1
+                if self.idx >= len(g) or busy:
+                    continue
+                cur = g[self.idx]
+                if cur["start"] <= t + 0.05 and self.idx in self.audio:
+                    a = self.audio.pop(self.idx)
+                    late = t - cur["start"]
+                    if late > 0.4:   # geç kaldıysak baştan küçük bir kısım kes
+                        a = a[int(min(late - 0.4, 0.6) * TTS_SR):]
+                    self.eng.ducker.exe = self.eng.ducker.exe or "brave.exe"
+                    self.eng.ducker.level = self.app.cfg["duck"] / 100.0
+                    self.eng.ducker.duck(True)
+                    try:
+                        log(f"ÇAL: #{self.idx} t={t:.1f} '{cur['tr'][:40]}'")
+                        sd.play(a * (self.app.cfg["volume"] / 100.0), TTS_SR, blocking=False)
+                        self.play_until = now + len(a) / TTS_SR
+                        self.playing_idx = self.idx
+                    except Exception as e:
+                        self.app.log_sys(f"Çalma hatası: {e}")
+                    self.app.set_latency_text(f"Altyazı modu · fark: {max(late, 0):.1f} sn")
+                    if cur.get("lang") == "he":
+                        # öğrenme altyazısı açıksa Türkçe kaynağı ver (renkli İbranice eşleşme kendiliğinden gelir)
+                        sub = cur["src"] if self.app.cfg.get("learn_he") else cur["tr"]
+                        self.app.log_pair(cur["src"], cur["tr"], "TR→İbranice", now, sub=sub)
+                    else:
+                        self.app.log_pair(cur["src"], cur["tr"], "altyazı", now)
+                    self.idx += 1
+            except Exception:
+                log("HATA tick\n" + traceback.format_exc())
+                time.sleep(0.5)
+
+    def _ui_loop(self):
+        n = 0
+        while True:
+            time.sleep(0.5)
+            try:
+                self._plan_tick()
+            except Exception:
+                log("HATA plan\n" + traceback.format_exc())
+            n += 1
+            if n % 2:
+                continue
+            if self.connected():
+                vid = self.vid or "-"
+                txt = f"Tarayıcı eklentisi bağlı ✓   video: {vid}"
+                if self.eng.yt_active:
+                    txt += "   •  ALTYAZI MODU  ·  " + getattr(self, "stage_text", "")
+                elif self.loading:
+                    txt += "   •  altyazı hazırlanıyor…"
+                elif self.label:
+                    txt += f"   •  {self.label}"
+                self.app.set_ext_status(txt, True)
+            else:
+                self.app.set_ext_status("Tarayıcı eklentisi bağlı değil (YouTube altyazı modu için eklentiyi kur)", False)

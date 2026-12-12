@@ -1,0 +1,14 @@
+customtkinter==5.2.2
+faster-whisper>=1.1.0
+numpy<2.3
+requests
+psutil
+sounddevice
+miniaudio
+edge-tts>=7.0.0
+pycaw
+comtypes
+nvidia-cublas-cu12
+nvidia-cudnn-cu12==9.*
+youtube-transcript-api>=1.2.0
+yt-dlp

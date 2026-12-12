@@ -1,0 +1,861 @@
+# -*- coding: utf-8 -*-
+"""
+Türkçe Dublaj — kişisel canlı dublaj + İbranice öğrenme programı
+Seçilen pencerenin (ör. Brave) sesini dinler -> Whisper (GPU) ile yazıya döker ->
+Türkçeye çevirir -> konuşanın ses tonuna göre (kadın/erkek, ince/kalın) Türkçe seslendirir.
+"""
+import os, sys, json, time, queue, threading, asyncio, subprocess, ctypes, glob, re
+from ctypes import wintypes
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+CFG_PATH = os.path.join(APP_DIR, "ayarlar.json")
+PROCCAP = os.path.join(APP_DIR, "proccap.exe")
+
+# --- NVIDIA DLL'leri (pip ile gelen cuBLAS / cuDNN) ---
+def _add_cuda_dlls():
+    for sp in sys.path:
+        for d in glob.glob(os.path.join(sp, "nvidia", "*", "bin")):
+            try:
+                os.add_dll_directory(d)
+                os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+            except Exception:
+                pass
+_add_cuda_dlls()
+
+import numpy as np
+import requests
+import psutil
+import customtkinter as ctk
+sys.path.insert(0, APP_DIR)
+import ytmode
+
+SR = 16000
+FRAME = 480  # 30 ms
+
+DEFAULTS = {
+    "window_exe": "brave.exe",
+    "src_lang": "Otomatik",
+    "model": "Hızlı (turbo)",
+    "voice_mode": "Karakterlere göre",
+    "rate": 10,
+    "duck": 25,
+    "subtitle": True,
+    "volume": 100,
+    "mode": "Otomatik",
+    "learn_he": False,
+    "sub_scale": 1.0,
+    "auto_window": True,
+    "yt_priority": True,
+    "tr_to_he": True,
+    "tr_he_voice": True,
+    "sub_visible": True,
+}
+
+def load_cfg():
+    c = dict(DEFAULTS)
+    try:
+        with open(CFG_PATH, "r", encoding="utf-8") as f:
+            c.update(json.load(f))
+    except Exception:
+        pass
+    return c
+
+def save_cfg(c):
+    try:
+        with open(CFG_PATH, "w", encoding="utf-8") as f:
+            json.dump(c, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+# ---------------------------------------------------------------- pencereler
+user32 = ctypes.windll.user32
+def list_windows():
+    out = []
+    my = os.getpid()
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(hwnd, lp):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        n = user32.GetWindowTextLengthW(hwnd)
+        if n == 0:
+            return True
+        buf = ctypes.create_unicode_buffer(n + 1)
+        user32.GetWindowTextW(hwnd, buf, n + 1)
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == my:
+            return True
+        try:
+            name = psutil.Process(pid.value).name()
+        except Exception:
+            return True
+        if name.lower() in ("explorer.exe", "textinputhost.exe", "applicationframehost.exe", "systemsettings.exe"):
+            return True
+        out.append((name, buf.value, pid.value))
+        return True
+    user32.EnumWindows(cb, 0)
+    return out
+
+def root_pid(pid):
+    try:
+        p = psutil.Process(pid)
+        while True:
+            par = p.parent()
+            if par is None or par.name().lower() != p.name().lower():
+                return p.pid
+            p = par
+    except Exception:
+        return pid
+
+# ---------------------------------------------------------------- ses kısma
+class Ducker:
+    def __init__(self):
+        self.exe = None
+        self.level = 0.25
+        self.ducked = False
+        self.lock = threading.Lock()
+
+    def _set(self, v):
+        try:
+            import comtypes
+            comtypes.CoInitialize()
+            from pycaw.pycaw import AudioUtilities
+            for s in AudioUtilities.GetAllSessions():
+                if s.Process and self.exe and s.Process.name().lower() == self.exe.lower():
+                    s.SimpleAudioVolume.SetMasterVolume(float(v), None)
+        except Exception:
+            pass
+
+    def duck(self, on):
+        with self.lock:
+            if on == self.ducked or not self.exe:
+                return
+            self.ducked = on
+        threading.Thread(target=self._set, args=(self.level if on else 1.0,), daemon=True).start()
+
+# ---------------------------------------------------------------- ses yüksekliği (F0) -> karakter
+def estimate_f0(x):
+    """Sesli kısımların medyan perde frekansı (Hz). Bulunamazsa None."""
+    f0s = []
+    n = 1024
+    for i in range(0, len(x) - n, n // 2):
+        fr = x[i:i + n]
+        if np.sqrt(np.mean(fr ** 2)) < 0.02:
+            continue
+        fr = fr - fr.mean()
+        ac = np.correlate(fr, fr, "full")[n - 1:]
+        lo, hi = SR // 400, SR // 70  # 70–400 Hz
+        seg = ac[lo:hi]
+        if len(seg) == 0 or ac[0] <= 0:
+            continue
+        k = int(np.argmax(seg)) + lo
+        if ac[k] / ac[0] > 0.35:
+            f0s.append(SR / k)
+    if len(f0s) < 3:
+        return None
+    return float(np.median(f0s))
+
+from dil import NATIVE, LEARN, BROWSERS as BROWSER_URLS, NATIVE_VOICE_MALE as MALE, NATIVE_VOICE_FEMALE as FEMALE, LEARN_VOICE_MALE, LEARN_VOICE_FEMALE
+def pick_voice(f0, mode, last):
+    """Ses tonuna göre 4 karakter sesi: kalın erkek, erkek, kadın, ince kadın."""
+    if mode == "Hep erkek":
+        return (MALE, "+0Hz", "erkek")
+    if mode == "Hep kadın":
+        return (FEMALE, "+0Hz", "kadın")
+    if f0 is None:
+        return last or (MALE, "+0Hz", "erkek")
+    if f0 < 115:
+        return (MALE, "-8Hz", "kalın erkek")
+    if f0 < 165:
+        return (MALE, "+4Hz", "erkek")
+    if f0 < 240:
+        return (FEMALE, "+0Hz", "kadın")
+    return (FEMALE, "+10Hz", "ince ses")
+
+# ---------------------------------------------------------------- motor
+HALLU = re.compile(r"^(thank(s| you)[ .!]*(for watching)?[.!]*|you|bye\.?|\.+|subtitles by.*|altyazı.*|תודה רבה\.?|♪+)$", re.I)
+
+class Engine:
+    def __init__(self, ui):
+        self.ui = ui
+        self.model = None
+        self.model_name = None
+        self.running = False
+        self.proc = None
+        self.seg_q = queue.Queue()
+        self.tts_q = queue.Queue()
+        self.play_q = queue.Queue()
+        self.ducker = Ducker()
+        self.http = requests.Session()
+        self.last_voice = None
+        self.cfg = ui.cfg
+        self.yt_active = False   # YouTube altyazı modu çalışırken dinleme modu susar
+        self.model_loading = False
+        self.listen_failed = False
+        self.pid = self.exe = None
+        threading.Thread(target=self._asr_loop, daemon=True).start()
+        threading.Thread(target=self._tts_loop, daemon=True).start()
+        threading.Thread(target=self._play_loop, daemon=True).start()
+
+    # ---- model
+    def ensure_model(self):
+        if self.model is None and not self.model_loading:
+            threading.Thread(target=self.load_model, args=(self.cfg["model"],), daemon=True).start()
+
+    def load_model(self, which):
+        name = "large-v3" if which.startswith("En doğru") else "large-v3-turbo"
+        if self.model is not None and self.model_name == name:
+            return
+        if self.model_loading:
+            return
+        self.model_loading = True
+        try:
+            self._load_model(name)
+        finally:
+            self.model_loading = False
+
+    def _load_model(self, name):
+        self.ui.status(f"Ses tanıma modeli yükleniyor ({name})… ilk seferde indirilir, biraz sürebilir.")
+        from faster_whisper import WhisperModel
+        try:
+            self.model = WhisperModel(name, device="cuda", compute_type="float16")
+            dev = "Ekran kartı (GPU)"
+        except Exception as e:
+            self.ui.log_sys(f"GPU açılamadı, işlemciye geçiliyor: {e}")
+            self.model = WhisperModel("small", device="cpu", compute_type="int8")
+            name, dev = "small", "İşlemci (yavaş)"
+        self.model_name = name
+        # ısınma
+        try:
+            list(self.model.transcribe(np.zeros(SR, np.float32), beam_size=1)[0])
+        except Exception:
+            pass
+        self.ui.set_engine_text(f"Dinleme motoru hazır — {dev}, {name}")
+
+    # ---- başlat / durdur
+    def start(self, pid, exe):
+        """Sadece oturumu açar. Ses yakalama ve ekran kartı, dinleme gerçekten gerekince açılır."""
+        if self.running:
+            return True
+        self.ducker.exe = exe or "brave.exe"
+        self.pid, self.exe = pid, exe
+        self.running = True
+        self.ui.status(f"Çalışıyor: {exe}")
+        return True
+
+    @property
+    def listening(self):
+        return self.proc is not None
+
+    def start_listen(self):
+        if not self.running or self.proc is not None or self.listen_failed:
+            return
+        self.ensure_model()
+        err = None
+        if self.pid:
+            try:
+                self.proc = subprocess.Popen([PROCCAP, str(root_pid(self.pid))], stdout=subprocess.PIPE,
+                                             stderr=subprocess.PIPE, creationflags=0x08000000, bufsize=0)
+                line = self.proc.stderr.readline().decode(errors="ignore").strip()
+                if not line.startswith("OK"):
+                    err = line or "bilinmeyen hata"
+            except Exception as e:
+                err = str(e)
+        else:
+            err = "pencere seçilmedi"
+        if err:
+            try:
+                self.proc and self.proc.kill()
+            except Exception:
+                pass
+            self.proc = None
+            self.listen_failed = True
+            self.ui.log_sys(f"Dinleme modu açılamadı ({err}).")
+            return
+        threading.Thread(target=self._capture_loop, args=(self.proc,), daemon=True).start()
+
+    def stop_listen(self):
+        p, self.proc = self.proc, None
+        try:
+            p and p.kill()
+        except Exception:
+            pass
+        for q in (self.seg_q, self.tts_q, self.play_q):
+            try:
+                while True:
+                    q.get_nowait()
+            except queue.Empty:
+                pass
+
+    def stop(self):
+        self.running = False
+        self.listen_failed = False
+        self.stop_listen()
+        self.ducker.duck(False)
+        self.ui.status("Durduruldu.")
+
+    # ---- yakalama + konuşma bölütleme
+    def _capture_loop(self, proc):
+        st = proc.stdout
+        floor = 0.003
+        buf = []          # aktif konuşma kareleri
+        pre = []          # konuşma öncesi tampon
+        silent = 0
+        speaking = False
+        seg_start = 0
+        pending = b""
+        while self.running and self.proc is proc:
+            data = st.read(FRAME * 2 * 5)
+            if not data:
+                break
+            pending += data
+            while len(pending) >= FRAME * 2:
+                fr = np.frombuffer(pending[:FRAME * 2], np.int16).astype(np.float32) / 32768.0
+                pending = pending[FRAME * 2:]
+                rms = float(np.sqrt(np.mean(fr * fr)) + 1e-9)
+                if not speaking:
+                    floor = 0.995 * floor + 0.005 * rms if rms < floor * 4 else floor
+                thr = max(0.004, floor * 3.0)
+                is_sp = rms > thr
+                if not speaking:
+                    pre.append(fr)
+                    if len(pre) > 8:
+                        pre.pop(0)
+                    if is_sp:
+                        speaking = True
+                        buf = list(pre)
+                        pre = []
+                        silent = 0
+                        seg_start = time.time()
+                else:
+                    buf.append(fr)
+                    silent = 0 if is_sp else silent + 1
+                    dur = len(buf) * FRAME / SR
+                    # cümle sonu: 0.45 sn sessizlik ya da 7 sn dolunca böl
+                    if silent >= 15 or dur >= 7.0 or (dur > 3.5 and silent >= 8):
+                        audio = np.concatenate(buf)
+                        speaking = False
+                        buf = []
+                        if dur - silent * FRAME / SR > 0.35:
+                            self.seg_q.put((audio, time.time()))
+        if self.running and self.proc is proc:
+            self.proc = None
+            self.ui.post(self.ui.on_capture_lost)
+
+    # ---- tanıma + çeviri
+    def _translate(self, text, src, tl=NATIVE):
+        sl = {"İngilizce": "en", "İbranice": "iw", "Türkçe": "tr"}.get(src, "auto")
+        try:
+            r = self.http.get("https://translate.googleapis.com/translate_a/single",
+                              params={"client": "gtx", "sl": sl, "tl": tl, "dt": "t", "q": text}, timeout=6)
+            j = r.json()
+            return "".join(p[0] for p in j[0] if p and p[0])
+        except Exception as e:
+            self.ui.log_sys(f"Çeviri hatası: {e}")
+            return None
+
+    def _asr_loop(self):
+        while True:
+            audio, t_end = self.seg_q.get()
+            if not self.running or self.model is None or self.yt_active:
+                continue
+            # geride kaldıysak eski parçaları birleştir (gecikme birikmesin)
+            while self.seg_q.qsize() > 1:
+                a2, t_end = self.seg_q.get()
+                audio = np.concatenate([audio, a2])
+            peak = float(np.max(np.abs(audio)) + 1e-6)
+            audio = (audio * min(0.9 / peak, 20.0)).astype(np.float32)
+            src = self.cfg["src_lang"]
+            lang = {"İngilizce": "en", "İbranice": "he"}.get(src)
+            try:
+                segs, info = self.model.transcribe(audio, language=lang, beam_size=1, best_of=1, temperature=0.0,
+                                                   condition_on_previous_text=False, without_timestamps=True,
+                                                   vad_filter=False, no_speech_threshold=0.6)
+                segs = [s for s in segs if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)]
+                text = " ".join(s.text.strip() for s in segs).strip()
+            except Exception as e:
+                self.ui.log_sys(f"Tanıma hatası: {e}")
+                continue
+            if not text or HALLU.match(text) or len(text) < 2:
+                continue
+            if lang is None and getattr(info, "language", None) == NATIVE:
+                # Türkçe konuşma -> İbraniceye çevir (ayar kapalıysa atla)
+                if not self.cfg.get("tr_to_he", True):
+                    continue
+                he = self._translate(text, "Türkçe", LEARN)
+                if not he:
+                    continue
+                sub = text if self.cfg.get("learn_he") else he
+                self.ui.log_pair(text, he, "TR→İbranice", t_end, sub=sub)
+                if self.cfg.get("tr_he_voice", True):
+                    v = LEARN_VOICE_FEMALE if self.cfg["voice_mode"] == "Hep kadın" else LEARN_VOICE_MALE
+                    self.tts_q.put((he, (v, "+0Hz", "İbranice"), t_end))
+                continue
+            f0 = estimate_f0(audio)
+            tr = self._translate(text, src)
+            if not tr:
+                continue
+            voice = pick_voice(f0, self.cfg["voice_mode"], self.last_voice)
+            self.last_voice = voice
+            self.ui.log_pair(text, tr, voice[2], t_end)
+            self.tts_q.put((tr, voice, t_end))
+
+    # ---- seslendirme (sentez paralel, çalma sıralı)
+    def _tts_loop(self):
+        import edge_tts, miniaudio
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        async def synth(text, voice, rate, pitch):
+            com = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
+            b = bytearray()
+            async for ch in com.stream():
+                if ch["type"] == "audio":
+                    b.extend(ch["data"])
+            return bytes(b)
+        while True:
+            text, voice, t_end = self.tts_q.get()
+            if not self.running or self.yt_active:
+                continue
+            backlog = self.tts_q.qsize() + self.play_q.qsize()
+            rate = int(self.cfg["rate"]) + min(backlog * 15, 45)   # geride kalınca hızlan
+            try:
+                mp3 = loop.run_until_complete(synth(text, voice[0], f"+{rate}%", voice[1]))
+                pcm = miniaudio.decode(mp3, output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=24000)
+                arr = np.frombuffer(pcm.samples, np.int16).astype(np.float32) / 32768.0
+                self.play_q.put((arr, t_end))
+            except Exception as e:
+                self.ui.log_sys(f"Seslendirme hatası: {e}")
+
+    def _play_loop(self):
+        import sounddevice as sd
+        while True:
+            try:
+                arr, t_end = self.play_q.get(timeout=0.6)
+            except queue.Empty:
+                self.ducker.duck(False)
+                continue
+            if not self.running or self.yt_active:
+                continue
+            self.ducker.level = self.cfg["duck"] / 100.0
+            self.ducker.duck(True)
+            self.ui.set_latency(time.time() - t_end)
+            try:
+                sd.play(arr * (self.cfg["volume"] / 100.0), 24000, blocking=True)
+            except Exception as e:
+                self.ui.log_sys(f"Çalma hatası: {e}")
+
+from learn import Subtitle
+
+# ---------------------------------------------------------------- arayüz
+ACCENT = "#E53935"
+class App(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+        ctk.set_appearance_mode("dark")
+        self.cfg = load_cfg()
+        if not self.cfg.get("rate_v3"):          # yeni varsayılan: 1.10x
+            self.cfg["rate"] = 10; self.cfg["rate_v3"] = True; save_cfg(self.cfg)
+        self.title("Türkçe Dublaj")
+        self.geometry("1020x660")
+        self.minsize(880, 560)
+        self.configure(fg_color="#121218")
+        self.windows = []
+        self.sub = None
+        self._uiq = queue.Queue()
+        self._listeners = {}
+        self.after(30, self._pump)
+
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.pack(fill="x", padx=20, pady=(16, 4))
+        ctk.CTkLabel(head, text="🎙  Türkçe Dublaj", font=("Segoe UI", 26, "bold")).pack(side="left")
+        self.lat = ctk.CTkLabel(head, text="", font=("Segoe UI", 13), text_color="#9E9E9E")
+        self.lat.pack(side="right")
+
+        tabs = ctk.CTkTabview(self, fg_color="#1A1A22", segmented_button_selected_color=ACCENT,
+                              segmented_button_selected_hover_color="#C62828")
+        tabs.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        t1 = tabs.add("🎧  Canlı Dublaj")
+        t2 = tabs.add("✡  İbranice Çalışma")
+        self.t2 = t2
+
+        left = ctk.CTkScrollableFrame(t1, width=310, fg_color="#22222C", corner_radius=14)
+        left.pack(side="left", fill="y", padx=(6, 10), pady=6)
+        right = ctk.CTkFrame(t1, fg_color="#22222C", corner_radius=14)
+        right.pack(side="left", fill="both", expand=True, pady=6, padx=(0, 6))
+
+        def lab(t):
+            ctk.CTkLabel(left, text=t, font=("Segoe UI", 13, "bold"), text_color="#BDBDBD",
+                         anchor="w").pack(fill="x", padx=16, pady=(12, 3))
+
+        lab("Dinlenecek pencere")
+        row = ctk.CTkFrame(left, fg_color="transparent"); row.pack(fill="x", padx=14)
+        self.win_box = ctk.CTkComboBox(row, values=[], width=250, state="readonly")
+        self.win_box.pack(side="left")
+        ctk.CTkButton(row, text="↻", width=36, command=self.refresh_windows,
+                      fg_color="#33333F", hover_color="#44444F").pack(side="left", padx=6)
+        self.autov = ctk.BooleanVar(value=self.cfg.get("auto_window", True))
+        ctk.CTkCheckBox(left, text="Otomatik algıla (tarayıcıyı ve açık YouTube sekmesini kendisi bulur)",
+                        variable=self.autov, font=("Segoe UI", 11), checkbox_width=18, checkbox_height=18,
+                        fg_color=ACCENT, command=self.on_auto).pack(anchor="w", padx=16, pady=(6, 0))
+
+        self.btn = ctk.CTkButton(left, text="▶  Dinle ve Sesli Çevir   (F9)", height=48, corner_radius=12,
+                                 font=("Segoe UI", 16, "bold"), fg_color=ACCENT, hover_color="#C62828",
+                                 command=self.toggle)
+        self.btn.pack(fill="x", padx=16, pady=(12, 0))
+
+        lab("Çalışma modu")
+        self.mode = ctk.CTkSegmentedButton(left, values=["Otomatik", "Sadece dinleme"], selected_color=ACCENT,
+                                           command=self.on_mode)
+        self.mode.set(self.cfg.get("mode", "Otomatik")); self.mode.pack(fill="x", padx=16)
+        self.ytpv = ctk.BooleanVar(value=self.cfg.get("yt_priority", True))
+        ctk.CTkCheckBox(left, text="Öncelik YouTube altyazısı (sekme değişince bekler, dinlemeye düşmez)",
+                        variable=self.ytpv, font=("Segoe UI", 11), checkbox_width=18, checkbox_height=18,
+                        fg_color=ACCENT, command=lambda: self.setc("yt_priority", self.ytpv.get())
+                        ).pack(anchor="w", padx=16, pady=(6, 0))
+        ctk.CTkLabel(left, text="Otomatik: YouTube'da altyazıyı eklentiden alır, ekran kartı\nhiç çalışmaz. Altyazı yoksa ya da başka sitedeysen\nkendiliğinden dinleyerek çeviriye geçer.",
+                     font=("Segoe UI", 11), text_color="#8A8A96", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 0))
+
+        sec = ctk.CTkLabel(left, text="ORTAK AYARLAR", font=("Segoe UI", 11, "bold"), text_color=ACCENT, anchor="w")
+        sec.pack(fill="x", padx=16, pady=(18, 0))
+        lab("Kaynak dil")
+        self.src = ctk.CTkSegmentedButton(left, values=["Otomatik", "İngilizce", "İbranice"],
+                                          selected_color=ACCENT, command=lambda v: self.setc("src_lang", v))
+        self.src.set(self.cfg["src_lang"]); self.src.pack(fill="x", padx=16)
+
+        self._listen_sec_anchor = True
+        lab("Seslendirme")
+        self.vm = ctk.CTkSegmentedButton(left, values=["Erkek", "Kadın", "Karakterlere göre"],
+                                         selected_color=ACCENT, command=self.on_voice)
+        vm0 = {"Hep erkek": "Erkek", "Hep kadın": "Kadın"}.get(self.cfg["voice_mode"], self.cfg["voice_mode"])
+        self.vm.set(vm0); self.vm.pack(fill="x", padx=16)
+        ctk.CTkLabel(left, text="Karakterlere göre: sadece dinleme modunda, ses tonundan\nkadın/erkek ayırır. YouTube modunda erkek sesi okur.",
+                     font=("Segoe UI", 11), text_color="#8A8A96", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 0))
+        self._rate_slider(left)
+        self.duck_l = self._slider(left, "Çeviri okunurken video sesi", "duck", 0, 100, lambda v: f"%{int(v)}")
+        self.vol_l = self._slider(left, "Dublaj ses seviyesi", "volume", 20, 150, lambda v: f"%{int(v)}")
+        self.subv = ctk.BooleanVar(value=self.cfg["subtitle"])
+        ctk.CTkSwitch(left, text="Ekranda Türkçe altyazı", variable=self.subv, progress_color=ACCENT,
+                      command=lambda: self.setc("subtitle", self.subv.get())).pack(anchor="w", padx=16, pady=(14, 4))
+        fr = ctk.CTkFrame(left, fg_color="transparent"); fr.pack(fill="x", padx=16, pady=(10, 0))
+        ctk.CTkLabel(fr, text="Altyazı boyutu", font=("Segoe UI", 13, "bold"), text_color="#BDBDBD").pack(side="left")
+        sc_val = ctk.CTkLabel(fr, text=f"%{int(self.cfg.get('sub_scale', 1.0) * 100)}", text_color="#FF8A80")
+        sc_val.pack(side="right")
+        sc = ctk.CTkSlider(left, from_=0.6, to=1.8, number_of_steps=12, button_color=ACCENT, progress_color=ACCENT,
+                           command=lambda v: self.setc("sub_scale", round(v, 2)))
+        sc.set(self.cfg.get("sub_scale", 1.0)); sc.pack(fill="x", padx=16, pady=(4, 0))
+        self.listen("sub_scale", lambda v: (sc_val.configure(text=f"%{int(v * 100)}"), sc.set(v)))
+        self.learnv = ctk.BooleanVar(value=self.cfg.get("learn_he", False))
+        ctk.CTkSwitch(left, text="İbranice öğrenme altyazısı", variable=self.learnv, progress_color=ACCENT,
+                      command=self.on_learn).pack(anchor="w", padx=16, pady=(6, 0))
+        ctk.CTkLabel(left, text="Türkçe cümlenin İbranicesi, kelimeler renkli iplerle\neşleşik. İbranice kelimenin üstüne gel: sesli okur.\nFare altyazının üstündeyken altyazı donar.",
+                     font=("Segoe UI", 11), text_color="#8A8A96", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 4))
+        self.trhev = ctk.BooleanVar(value=self.cfg.get("tr_to_he", True))
+        self.trhevv = ctk.BooleanVar(value=self.cfg.get("tr_he_voice", True))
+        ctk.CTkSwitch(left, text="Türkçe videoyu İbraniceye çevir", variable=self.trhev, progress_color=ACCENT,
+                      command=lambda: self.setc("tr_to_he", self.trhev.get())).pack(anchor="w", padx=16, pady=(10, 0))
+        ctk.CTkSwitch(left, text="   └ İbranice seslendir (kapalı: sadece altyazı)", variable=self.trhevv,
+                      progress_color=ACCENT, command=lambda: self.setc("tr_he_voice", self.trhevv.get())
+                      ).pack(anchor="w", padx=16, pady=(4, 0))
+        ctk.CTkLabel(left, text="Türkçe konuşmayı / altyazıyı İbraniceye çevirir.\nÖğrenme altyazısı açıksa renkli eşleşmeyle gösterir.",
+                     font=("Segoe UI", 11), text_color="#8A8A96", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 4))
+
+        ctk.CTkLabel(left, text="DİNLEME MODU AYARI (ekran kartı)", font=("Segoe UI", 11, "bold"), text_color=ACCENT,
+                     anchor="w").pack(fill="x", padx=16, pady=(18, 0))
+        lab("Tanıma modeli")
+        self.mdl = ctk.CTkSegmentedButton(left, values=["Hızlı (turbo)", "En doğru"],
+                                          selected_color=ACCENT, command=self.on_model)
+        self.mdl.set(self.cfg["model"]); self.mdl.pack(fill="x", padx=16)
+
+        ctk.CTkLabel(left, text="Sadece YouTube dışında / altyazısız videoda kullanılır.\nİbranice için 'En doğru' daha iyi tanır.",
+                     font=("Segoe UI", 11), text_color="#8A8A96", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 12))
+
+
+        ctk.CTkLabel(right, text="Canlı çeviri", font=("Segoe UI", 15, "bold"), anchor="w").pack(fill="x", padx=16, pady=(12, 4))
+        self.txt = ctk.CTkTextbox(right, font=("Segoe UI", 15), fg_color="#17171E", wrap="word", corner_radius=10)
+        self.txt.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        tb = self.txt._textbox
+        tb.tag_config("orig", foreground="#8A8A96")
+        tb.tag_config("tr", foreground="#FFFFFF")
+        tb.tag_config("who", foreground="#FF8A80")
+        tb.tag_config("sys", foreground="#FFB74D")
+        self.txt.configure(state="disabled")
+
+        self.engl = ctk.CTkLabel(self, text="Kaynak: —", anchor="w", font=("Segoe UI", 12, "bold"), text_color="#90CAF9")
+        self.engl.pack(fill="x", padx=20, pady=(0, 2))
+        extrow = ctk.CTkFrame(self, fg_color="transparent"); extrow.pack(fill="x", padx=20, pady=(0, 2))
+        self.ext = ctk.CTkLabel(extrow, text="Tarayıcı eklentisi bekleniyor…", anchor="w", font=("Segoe UI", 12, "bold"),
+                                text_color="#FFB74D")
+        self.ext.pack(side="left")
+        ctk.CTkButton(extrow, text="Tarayıcı eklentisini kur", width=150, height=26, fg_color="#33333F",
+                      hover_color="#44444F", command=self.install_ext).pack(side="right")
+        self.stat = ctk.CTkLabel(self, text="Hazır — F9 ile başlat", anchor="w", font=("Segoe UI", 12), text_color="#9E9E9E")
+        self.stat.pack(fill="x", padx=22, pady=(0, 10))
+
+        self.engine = Engine(self)
+        from learn import Learner
+        self.learner = Learner()
+        from study import StudyTab
+        self.study = StudyTab(self.t2, self)
+        self.yt = ytmode.YTDubber(self, self.engine)
+        self.refresh_windows()
+        if self.cfg.get("auto_window", True):
+            self.win_box.configure(state="disabled")
+        self.engine_text = "Dinleme motoru kapalı (gerekince açılır)"
+        self.after(500, self._manage)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        threading.Thread(target=self._hotkey_loop, daemon=True).start()
+
+    def _hotkey_loop(self):
+        """F9: hangi pencere önde olursa olsun dublajı aç/kapat."""
+        if not user32.RegisterHotKey(None, 1, 0x4000, 0x78):  # MOD_NOREPEAT, VK_F9
+            return
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
+            if msg.message == 0x0312:
+                self.post(self.toggle)
+
+    def _rate_slider(self, parent):
+        """Çeviri sesi hızı: kaydırınca hemen değişmez, 'Uygula'ya basınca güvenle uygulanır."""
+        fmt = lambda v: f"{1 + int(round(v)) / 100:.2f}x"
+        fr = ctk.CTkFrame(parent, fg_color="transparent"); fr.pack(fill="x", padx=16, pady=(12, 0))
+        ctk.CTkLabel(fr, text="Çeviri sesi hızı", font=("Segoe UI", 13, "bold"), text_color="#BDBDBD").pack(side="left")
+        val = ctk.CTkLabel(fr, text=fmt(self.cfg["rate"]), text_color="#FF8A80"); val.pack(side="right")
+        row = ctk.CTkFrame(parent, fg_color="transparent"); row.pack(fill="x", padx=16, pady=(4, 0))
+        apply = ctk.CTkButton(row, text="Uygula", width=70, height=24, fg_color="#2E7D32", hover_color="#388E3C")
+        def changed(v):
+            val.configure(text=fmt(v) + ("  (uygulanmadı)" if int(round(v)) != self.cfg["rate"] else ""))
+            if int(round(v)) != self.cfg["rate"]:
+                apply.pack(side="right", padx=(6, 0))
+            else:
+                apply.pack_forget()
+        s = ctk.CTkSlider(row, from_=0, to=80, number_of_steps=80, button_color=ACCENT, progress_color=ACCENT,
+                          command=changed)
+        s.set(self.cfg["rate"]); s.pack(side="left", fill="x", expand=True)
+        def do_apply():
+            self.setc("rate", int(round(s.get())))
+            val.configure(text=fmt(self.cfg["rate"]))
+            apply.pack_forget()
+            # çalan cümleye dokunma; henüz çalınmamış hazır sesleri at -> yeni hızla yeniden üretilir
+            try:
+                yt = self.yt
+                for k in [k for k in list(yt.audio) if k != yt.playing_idx]:
+                    yt.audio.pop(k, None)
+            except Exception:
+                pass
+            self.log_sys(f"Çeviri sesi hızı {fmt(self.cfg['rate'])} olarak uygulandı.")
+        apply.configure(command=do_apply)
+
+    def _slider(self, parent, title, key, a, b, fmt):
+        fr = ctk.CTkFrame(parent, fg_color="transparent"); fr.pack(fill="x", padx=16, pady=(12, 0))
+        ctk.CTkLabel(fr, text=title, font=("Segoe UI", 13, "bold"), text_color="#BDBDBD").pack(side="left")
+        val = ctk.CTkLabel(fr, text=fmt(self.cfg[key]), text_color="#FF8A80"); val.pack(side="right")
+        s = ctk.CTkSlider(parent, from_=a, to=b, button_color=ACCENT, progress_color=ACCENT,
+                          command=lambda v: (val.configure(text=fmt(v)), self.setc(key, int(v))))
+        s.set(self.cfg[key]); s.pack(fill="x", padx=16, pady=(4, 0))
+        return val
+
+    # ---- ayarlar: tek kaynak (self.cfg) + dinleyiciler. Bir ayar değişince onu dinleyen her parça haberdar olur.
+    def listen(self, key, fn):
+        self._listeners.setdefault(key, []).append(fn)
+
+    def setc(self, k, v):
+        self.cfg[k] = v
+        for fn in list(self._listeners.get(k, [])):
+            try:
+                fn(v)
+            except Exception:
+                pass
+        save_cfg(self.cfg)
+
+    def on_model(self, v):
+        self.setc("model", v)
+        if self.engine.model is not None:   # zaten yüklüyse yenisine geç
+            threading.Thread(target=self.engine.load_model, args=(v,), daemon=True).start()
+
+    def on_learn(self):
+        self.setc("learn_he", self.learnv.get())
+        if self.sub and self.sub.cur:
+            self.sub.show(self.sub.cur)
+
+    def on_voice(self, v):
+        self.setc("voice_mode", {"Erkek": "Hep erkek", "Kadın": "Hep kadın"}.get(v, v))
+
+    def _manage(self):
+        """Hangi kaynak kullanılacak: YouTube eklentisi mi, dinleme (ekran kartı) mı?"""
+        try:
+            e, y = self.engine, self.yt
+            if e.running:
+                yt_ok = self.cfg.get("mode", "Otomatik") == "Otomatik" and y.covers_current()
+                need_listen = not yt_ok
+                if need_listen and not e.listening:
+                    e.start_listen()
+                elif not need_listen and e.listening:
+                    e.stop_listen()
+                if yt_ok and y.groups is None:
+                    t = "Kaynak: YouTube altyazısı hazırlanıyor…  (birkaç saniye)"
+                elif yt_ok:
+                    t = "Kaynak: YouTube altyazısı (eklenti)  —  ekran kartı boşta"
+                elif e.listening:
+                    t = "Kaynak: Dinleyerek çeviri (ekran kartı)"
+                    if e.model is None:
+                        t += "  —  model yükleniyor…"
+                else:
+                    t = "Kaynak: dinleme açılamadı"
+                self.engl.configure(text=t)
+            else:
+                self.engl.configure(text="Kaynak: —   (" + self.engine_text + ")")
+        finally:
+            self.after(500, self._manage)
+
+    BROWSERS = tuple(BROWSER_URLS)
+
+    def on_auto(self):
+        self.setc("auto_window", self.autov.get())
+        self.win_box.configure(state="disabled" if self.autov.get() else "readonly")
+        self.refresh_windows()
+
+    def _auto_pick(self):
+        """Önce ayarlardaki tarayıcı, yoksa ilk bulunan tarayıcı; içinde YouTube sekmesi olan pencere önce."""
+        pref = self.cfg.get("window_exe", "brave.exe").lower()
+        ws = self.windows
+        def score(w):
+            n, t, p = w
+            return ((n.lower() == pref) * 4 + (n.lower() in self.BROWSERS) * 2 + ("youtube" in t.lower()) * 1)
+        best = max(ws, key=score, default=None)
+        return best if best and score(best) >= 2 else None
+
+    def refresh_windows(self):
+        self.windows = list_windows()
+        vals = [f"{n.replace('.exe', '')} — {t[:48]}" for n, t, p in self.windows]
+        self.win_box.configure(values=vals)
+        pick = next((i for i, w in enumerate(self.windows) if w[0].lower() == self.cfg["window_exe"].lower()), 0 if vals else None)
+        if self.cfg.get("auto_window", True):
+            b = self._auto_pick()
+            if b:
+                pick = self.windows.index(b)
+        if pick is not None:
+            self.win_box.set(vals[pick])
+        else:
+            self.win_box.set("Pencere bulunamadı")
+
+    def toggle(self):
+        if self.engine.running:
+            self.engine.stop()
+            self.btn.configure(text="▶  Dinle ve Sesli Çevir   (F9)", fg_color=ACCENT)
+            if self.sub:
+                self.sub.destroy(); self.sub = None
+            return
+        if self.cfg.get("auto_window", True):
+            self.refresh_windows()
+        cur = self.win_box.get()
+        vals = [f"{n.replace('.exe', '')} — {t[:48]}" for n, t, p in self.windows]
+        if cur in vals:
+            name, title, pid = self.windows[vals.index(cur)]
+            self.setc("window_exe", name)
+        else:
+            name, pid = self.cfg.get("window_exe", "brave.exe"), None
+        if self.engine.start(pid, name):
+            self.btn.configure(text="■  Durdur   (F9)", fg_color="#424250")
+            if self.cfg["subtitle"]:
+                self.sub = Subtitle(self)
+            if self.cfg.get("mode", "Otomatik") == "Otomatik":
+                self.yt.start_session()
+
+    def on_mode(self, v):
+        self.setc("mode", v)
+        if v == "Otomatik" and self.engine.running:
+            self.yt.start_session()
+
+    def install_ext(self):
+        d = os.path.join(APP_DIR, "tarayici_eklentisi")
+        try:
+            ext_url = BROWSER_URLS.get(self.cfg.get("window_exe", "brave.exe").lower(), "chrome://extensions")
+            self.clipboard_clear(); self.clipboard_append(ext_url)
+            os.startfile(d)
+        except Exception:
+            pass
+        win = ctk.CTkToplevel(self); win.title("Tarayıcı eklentisi kurulumu"); win.geometry("560x330")
+        win.attributes("-topmost", True)
+        ctk.CTkLabel(win, justify="left", anchor="w", font=("Segoe UI", 14), text=(
+            "Bir kerelik kurulum (1 dakika):\n\n"
+            "1) Tarayıcının (Brave / Chrome / Opera / Edge) adres çubuğuna tıkla,\n"
+            "    Ctrl+V yapıp Enter'a bas (eklenti sayfası adresi panoya kopyalandı).\n"
+            "2) Sağ üstteki 'Geliştirici modu' anahtarını aç.\n"
+            "3) 'Paketlenmemiş öğe yükle' düğmesine bas.\n"
+            "4) Açılan klasör seçme penceresinde şu klasörü seç:\n"
+            f"    {d}\n"
+            "5) Açık YouTube sekmesini bir kez yenile (F5).\n\n"
+            "Programın altında 'Tarayıcı eklentisi bağlı ✓' yazınca tamamdır.\n"
+            "Opera'da: önce 'Geliştirici modu', sonra 'Paketlenmemiş uzantı yükle'.")).pack(fill="both", expand=True, padx=20, pady=16)
+
+    def on_capture_lost(self):
+        if self.engine.running:
+            self.engine.listen_failed = True
+            self.status("Dinlenen pencere kapandı. YouTube modu çalışmaya devam eder; dinleme için pencereyi yenileyip tekrar başlat.")
+
+    # --- iş parçacıklarından güvenli çağrılar
+    def status(self, t): self.post(lambda: self.stat.configure(text=t))
+    # iş parçacıkları arayüze doğrudan dokunmaz: kuyruğa koyar, ana döngü işler (donmayı önler)
+    def post(self, fn):
+        self._uiq.put(fn)
+
+    def _pump(self):
+        try:
+            for _ in range(200):
+                fn = self._uiq.get_nowait()
+                try:
+                    fn()
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
+        self.after(30, self._pump)
+
+    def set_engine_text(self, t):
+        self.engine_text = t
+    def set_latency_text(self, t): self.post(lambda: self.lat.configure(text=t))
+    def set_ext_status(self, t, ok):
+        self.post(lambda: self.ext.configure(text=t, text_color="#81C784" if ok else "#FFB74D"))
+    def set_latency(self, s): self.post(lambda: self.lat.configure(text=f"Gecikme: {s:.1f} sn"))
+    def log_sys(self, t): self.post(lambda: self._append([(t + "\n\n", "sys")]))
+    def log_pair(self, o, tr, who, t, sub=None):
+        def f():
+            self._append([(f"[{who}]  ", "who"), (o + "\n", "orig"), (tr + "\n\n", "tr")])
+            if self.sub:
+                self.sub.show(sub or tr)
+        self.post(f)
+    def _append(self, parts):
+        self.txt.configure(state="normal")
+        for s, tag in parts:
+            self.txt._textbox.insert("end", s, tag)
+        lines = int(self.txt._textbox.index("end-1c").split(".")[0])
+        if lines > 400:
+            self.txt._textbox.delete("1.0", f"{lines - 400}.0")
+        self.txt.configure(state="disabled")
+        self.txt.see("end")
+
+    def on_close(self):
+        try:
+            self.engine.stop()
+        except Exception:
+            pass
+        self.destroy()
+        os._exit(0)
+
+def single_instance():
+    """Program zaten açıksa ikinciyi açma: açık olanı öne getir."""
+    h = ctypes.windll.kernel32.CreateMutexW(None, False, "TurkceDublaj_TekKopya")
+    if ctypes.windll.kernel32.GetLastError() == 183:      # ERROR_ALREADY_EXISTS
+        hwnd = user32.FindWindowW(None, "Türkçe Dublaj")
+        if hwnd:
+            user32.ShowWindow(hwnd, 9); user32.SetForegroundWindow(hwnd)
+        sys.exit(0)
+    return h
+
+if __name__ == "__main__":
+    _mutex = single_instance()
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+    App().mainloop()
