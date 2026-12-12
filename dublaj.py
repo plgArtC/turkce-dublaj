@@ -346,10 +346,8 @@ class Engine:
     def _translate(self, text, src, tl=NATIVE):
         sl = {"İngilizce": "en", "İbranice": "iw", "Türkçe": "tr"}.get(src, "auto")
         try:
-            r = self.http.get("https://translate.googleapis.com/translate_a/single",
-                              params={"client": "gtx", "sl": sl, "tl": tl, "dt": "t", "q": text}, timeout=6)
-            j = r.json()
-            return "".join(p[0] for p in j[0] if p and p[0])
+            import ceviri
+            return ceviri.translate(text, sl, tl)
         except Exception as e:
             self.ui.log_sys(f"Çeviri hatası: {e}")
             return None

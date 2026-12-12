@@ -146,30 +146,9 @@ def group_sentences(snips):
 def translate_all(http, groups, sl, tl=None):
     tl = tl or NATIVE
     """Toplu çeviri (paket paket), satır sayısı tutmazsa tek tek."""
-    def gtx1(text):
-        r = http.get("https://translate.googleapis.com/translate_a/single",
-                     params={"client": "gtx", "sl": sl, "tl": tl, "dt": "t", "q": text}, timeout=15)
-        if r.status_code != 200:
-            raise RuntimeError(f"google gtx HTTP {r.status_code}")
-        return "".join(p[0] for p in r.json()[0] if p and p[0])
-    def gtx2(text):   # yedek uç nokta
-        r = http.get("https://clients5.google.com/translate_a/t",
-                     params={"client": "dict-chrome-ex", "sl": sl, "tl": tl, "q": text}, timeout=15)
-        if r.status_code != 200:
-            raise RuntimeError(f"google t HTTP {r.status_code}")
-        j = r.json()
-        x = j[0] if isinstance(j, list) else j
-        if isinstance(x, list):
-            x = x[0]
-        if isinstance(x, dict):
-            x = x.get("trans") or ""
-        return str(x)
     def gtx(text):
-        try:
-            return gtx1(text)
-        except Exception as e:
-            log(f"ÇEVİRİ hata (gtx): {e} — yedek deneniyor")
-            return gtx2(text)
+        import ceviri
+        return ceviri.translate(text, sl, tl)
     i = 0
     while i < len(groups):
         batch, size = [], 0
@@ -289,7 +268,9 @@ class YTDubber:
             srv = ThreadingHTTPServer(("127.0.0.1", PORT), _H)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
         except Exception as e:
-            app.log_sys(f"Eklenti bağlantı noktası açılamadı: {e}")
+            log(f"SUNUCU açılamadı: {e!r}")
+            app.log_sys("⚠ Tarayıcı eklentisiyle bağlantı kurulamadı: program başka bir kopyada açık olabilir. "
+                        "Görev Yöneticisi'nde pythonw.exe / python.exe işlemlerini kapatıp programı yeniden açın.")
         self.hb = {}            # her işçinin son nefes zamanı
         self.progress = {}
         self.workers = {}
@@ -809,11 +790,17 @@ class YTDubber:
                         a = a[int(min(late - 0.4, 0.6) * TTS_SR):]
                     self.eng.ducker.exe = self.eng.ducker.exe or "brave.exe"
                     self.eng.ducker.level = self.app.cfg["duck"] / 100.0
-                    self.eng.ducker.duck(True)
+                    # sadece altyazı (Türkçe video + İbranice seslendirme kapalı): videonun sesine dokunma, ses çalma
+                    subs_only = cur.get("silent") or (cur.get("lang") == "he" and not self.app.cfg.get("tr_he_voice", True))
+                    if not subs_only:
+                        self.eng.ducker.duck(True)
                     try:
-                        log(f"ÇAL: #{self.idx} t={t:.1f} '{cur['tr'][:40]}'")
-                        sd.play(a * (self.app.cfg["volume"] / 100.0), TTS_SR, blocking=False)
-                        self.play_until = now + len(a) / TTS_SR
+                        if subs_only:
+                            self.play_until = now + 0.05
+                        else:
+                            log(f"ÇAL: #{self.idx} t={t:.1f} '{cur['tr'][:40]}'")
+                            sd.play(a * (self.app.cfg["volume"] / 100.0), TTS_SR, blocking=False)
+                            self.play_until = now + len(a) / TTS_SR
                         self.playing_idx = self.idx
                     except Exception as e:
                         self.app.log_sys(f"Çalma hatası: {e}")

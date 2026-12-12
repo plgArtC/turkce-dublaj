@@ -29,7 +29,7 @@ subtitles into **language‑learning lessons** (Turkish ↔ Hebrew by default �
 - **Öğretici sekmesi:** Dilbilim ilkelerine göre seçilmiş **100 hazır cümle** (sıklık + kalıp öğrenme),
   kendi cümlelerin, altyazıdan / ekrandan gelenler, favoriler. Kelime bilgisi: tür, cinsiyet, zaman, **kök (שורש)**, resim.
 - **Kelime kartları:** Aralıklı tekrar (Leitner), 4 mod (Tanı / Hatırla / Dinle / Test), kök ailesi, örnek cümle,
-  günlük hedef ve seri. **338 temel kelime** hazır.
+  günlük hedef ve seri. **21 kategoride ~600 kelime** (fiil, zamir, edat, sıfat, zarf, soru + konular), kart karta tıklayınca çevrilir ve okunur.
 - **Tarayıcıda tıkla → çeviri:** Herhangi bir sitede kelimeye tıkla, şeffaf kutuda İbranicesi çıksın; çift tıkla → öğreticiye eklensin.
 
 ---
@@ -68,7 +68,7 @@ LEARN_SCRIPT = r"[\u0590-\u05FF]"  # öğrenilen dilin harf aralığı
 - Ses adlarının listesi: `venv\Scripts\edge-tts --list-voices`
 - Öğrenme içeriği (isteğe bağlı, yeni dil için yeniden yazılabilir):
   - `hazir_cumleler.py` — 100 cümle (ünite, ana dil, öğrenilen dil, kalıp notu)
-  - `kelimeler300.py` — temel kelimeler (kelime | okunuş | anlam | kök)
+  - `kelimeler.py` — kategorili kelimeler (kategori | kelime | okunuş | anlam | kök | not)
   - `sozluk.py` — cümlelerdeki kelimelerin okunuş / anlam / kök / dilbilgisi bilgisi
 - Arayüz metinleri Türkçedir; çevirmek için `dublaj.py`, `study.py`, `cards.py` içindeki metinleri değiştirin.
 - Yeni dil desteği eklediyseniz Pull Request'e açığız 🙌

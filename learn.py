@@ -55,17 +55,15 @@ class Learner:
         threading.Thread(target=self._say_loop, daemon=True).start()
 
     def _gtx(self, text, sl, tl, rm=False):
-        try:
-            return self._gtx1(text, sl, tl, rm)
-        except Exception as e:
-            _log(f"ÖĞRENME çeviri hata (gtx): {e!r} — yedek deneniyor")
-            r = self.http.get("https://clients5.google.com/translate_a/t",
-                              params={"client": "dict-chrome-ex", "sl": sl, "tl": tl, "q": text}, timeout=10)
-            j = r.json()
-            x = j[0] if isinstance(j, list) else j
-            if isinstance(x, list): x = x[0]
-            if isinstance(x, dict): x = x.get("trans") or ""
-            return str(x), "", ""
+        import ceviri
+        if not ceviri.google_busy():
+            try:
+                return self._gtx1(text, sl, tl, rm)
+            except Exception as e:
+                if "429" in repr(e):
+                    ceviri._cool["gtx"] = time.time() + 90
+                _log(f"ÖĞRENME çeviri hata (gtx): {e!r} — yedek deneniyor")
+        return ceviri.translate(text, sl, tl), "", ""
 
     def _gtx1(self, text, sl, tl, rm=False):
         params = {"client": "gtx", "sl": sl, "tl": tl, "dt": ["t", "rm"] if rm else "t", "q": text}

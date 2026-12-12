@@ -19,7 +19,7 @@ import customtkinter as ctk
 from learn import core, PALETTE
 from dil import NATIVE, LEARN, LEARN_SCRIPT
 from hazir_cumleler import READY
-from kelimeler300 import WORDS
+from kelimeler import WORDS
 
 BG = "#15161D"
 TXT = "#ECEFF4"
