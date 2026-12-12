@@ -286,9 +286,13 @@ class YTDubber:
         prev = prev_t = None
         with self.lock:
             # birden çok YouTube sekmesi varsa: oynayan sekme önceliklidir
-            if (self.st and s.get("vid") != self.st.get("vid") and (s.get("paused") or s.get("hidden"))
-                    and not self.st.get("paused") and now - self.st_time < 1.5):
-                return False
+            cur = self.st
+            if cur and s.get("vid") != cur.get("vid") and now - self.st_time < 1.5:
+                # birden çok YouTube sekmesi: önde (görünen) sekme önceliklidir; ikisi de aynıysa oynayan kazanır
+                if s.get("hidden") and not cur.get("hidden"):
+                    return False
+                if bool(s.get("hidden")) == bool(cur.get("hidden")) and s.get("paused") and not cur.get("paused"):
+                    return False
             self.st, self.st_time = s, now
             prev, prev_t = getattr(self, "_prev", (None, 0))
             self._prev = (s, now)
@@ -617,9 +621,9 @@ class YTDubber:
                 t, _, _ = self.video_time()
                 t = t or 0
                 # öncelik: şu andan itibaren ilerisi; sonra kalanlar (geri sarınca da hazır olsun)
-                ahead = [g for g in groups if g["end"] >= t - 1 and not g.get("tr") and not g.get("silent")]
-                rest = [g for g in groups if not g.get("tr") and not g.get("silent")]
-                todo = (ahead or rest)[:10]
+                # sadece oynatma noktasından önümüzdeki ~3 dakikayı çevir (bütün videoyu değil -> Google'ı yormaz)
+                todo = [g for g in groups if g["end"] >= t - 1 and g["start"] <= t + 180
+                        and not g.get("tr") and not g.get("silent")][:10]
                 if not todo:
                     time.sleep(0.3); continue
                 by = {}

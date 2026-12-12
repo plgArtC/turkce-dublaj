@@ -109,16 +109,34 @@ def root_pid(pid):
 
 # ---------------------------------------------------------------- ses kısma
 class Ducker:
+    """Video sesini kısar/açar. Tek iş parçacığı sırayla uygular (yarış olmaz); kısıkken yeni açılan
+    ses oturumlarını da (video değişince tarayıcı yenisini açar) yakalamak için 1.5 sn'de bir tazeler."""
     def __init__(self):
         self.exe = None
         self.level = 0.25
         self.ducked = False
-        self.lock = threading.Lock()
+        self.q = queue.Queue()
+        threading.Thread(target=self._loop, daemon=True).start()
 
-    def _set(self, v):
+    def _loop(self):
         try:
             import comtypes
             comtypes.CoInitialize()
+        except Exception:
+            pass
+        last = 0
+        while True:
+            try:
+                self.q.get(timeout=1.5)
+                while not self.q.empty():
+                    self.q.get_nowait()        # sadece en son isteği uygula
+            except queue.Empty:
+                if not self.ducked:
+                    continue                    # açıkken tazelemeye gerek yok
+            self._set(self.level if self.ducked else 1.0)
+
+    def _set(self, v):
+        try:
             from pycaw.pycaw import AudioUtilities
             for s in AudioUtilities.GetAllSessions():
                 if s.Process and self.exe and s.Process.name().lower() == self.exe.lower():
@@ -127,11 +145,11 @@ class Ducker:
             pass
 
     def duck(self, on):
-        with self.lock:
-            if on == self.ducked or not self.exe:
-                return
+        if not self.exe:
+            return
+        if on != self.ducked:
             self.ducked = on
-        threading.Thread(target=self._set, args=(self.level if on else 1.0,), daemon=True).start()
+            self.q.put(on)
 
 # ---------------------------------------------------------------- ses yüksekliği (F0) -> karakter
 def estimate_f0(x):
@@ -430,7 +448,8 @@ class Engine:
             try:
                 arr, t_end = self.play_q.get(timeout=0.6)
             except queue.Empty:
-                self.ducker.duck(False)
+                if not self.yt_active:          # YouTube modunda ses kısmayı o yönetir, karışma
+                    self.ducker.duck(False)
                 continue
             if not self.running or self.yt_active:
                 continue
