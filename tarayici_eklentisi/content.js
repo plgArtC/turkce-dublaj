@@ -13,12 +13,21 @@
   let last = 0, booted = false;
   function send(force) {
     const vid = vidFromUrl();
-    const v = document.querySelector("video.html5-main-video") || document.querySelector("video");
+    // Shorts: sayfada önceden yüklenmiş birçok video olur -> etkin (oynayan) olanı seç
+    const isShorts = location.pathname.startsWith("/shorts/");
+    let v = null, player = null;
+    if (isShorts) {
+      const act = document.querySelector("ytd-reel-video-renderer[is-active]") || document.querySelector("ytd-shorts");
+      v = act && act.querySelector("video");
+      if (!v) v = [...document.querySelectorAll("video")].find(x => !x.paused) || null;
+      player = v && v.closest(".html5-video-player");
+    }
+    v = v || document.querySelector("video.html5-main-video") || document.querySelector("video");
     if (!vid || !v) return;
     const now = Date.now();
     if (!force && now - last < 240) return;
     last = now;
-    const player = document.querySelector(".html5-video-player");
+    player = player || document.querySelector(".html5-video-player");
     const ad = !!(player && (player.classList.contains("ad-showing") || player.classList.contains("ad-interrupting")));
     const paused = v.paused || v.ended || v.readyState < 3;
     const hidden = document.visibilityState !== "visible";

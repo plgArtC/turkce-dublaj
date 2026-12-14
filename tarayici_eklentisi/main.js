@@ -52,12 +52,28 @@
     } catch (e) {}
   }
 
+  function urlVid() {
+    const u = new URL(location.href);
+    if (u.pathname === "/watch") return u.searchParams.get("v");
+    const m = u.pathname.match(/^\/(shorts|live|embed)\/([\w-]{11})/);
+    return m ? m[2] : null;
+  }
+  function pickPlayer() {   // normal video: #movie_player; Shorts: adresteki videoyu oynatan #shorts-player
+    const want = urlVid();
+    const cands = [document.getElementById("movie_player"),
+                   ...document.querySelectorAll("#shorts-player, .html5-video-player")].filter(Boolean);
+    for (const p of cands) {
+      try { if (p.getVideoData && p.getVideoData().video_id === want) return p; } catch (e) {}
+    }
+    return location.pathname.startsWith("/shorts/") ? null : document.getElementById("movie_player");
+  }
+
   let done = {}, busy = false;
   window.addEventListener("message", e => { if (e.source === window && e.data && e.data.__tdreq) { done = {}; } });
 
   setInterval(() => {
     if (busy) return;
-    const p = document.getElementById("movie_player");
+    const p = pickPlayer();
     if (!p || !p.getVideoData) return;
     const vid = p.getVideoData().video_id;
     if (!vid || done[vid]) return;

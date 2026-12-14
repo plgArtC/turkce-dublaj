@@ -1,7 +1,8 @@
 // Tarayıcıda bir kelimeye tıkla -> farenin üstünde şeffaf İbranice bilgi. Çift tıkla -> öğreticiye ekle.
 // (Sadece Türkçe Dublaj programı açıkken çalışır; bilgi yalnızca bu bilgisayardaki programa gider.)
 (function () {
-  if (window.__tdWord) return; window.__tdWord = 1;
+  if (window.__tdWordAlive && window.__tdWordAlive()) return;
+  window.__tdWordAlive = () => { try { return !!(chrome.runtime && chrome.runtime.id); } catch (e) { return false; } };
   let tip = null, hideT = null, last = "";
   function ensure() {
     if (!tip) { tip = document.createElement("div"); tip.id = "td-word-tip"; document.documentElement.appendChild(tip); }
@@ -33,20 +34,37 @@
   function skip(t) {
     return !t || t.closest("input,textarea,select,button,[contenteditable=true],a,video,#td-word-tip");
   }
-  document.addEventListener("click", e => {
-    if (e.button !== 0 || skip(e.target)) return;
-    const sel = String(window.getSelection() || "").trim();
-    let text = sel && sel.length < 60 && e.detail === 1 ? sel : wordAt(e.clientX, e.clientY);
-    if (!text || text.length > 60) { hide(); return; }
+  function lookup(text, x, y, say, hover) {
+    if (!text || text.length > 60) return;
     last = text;
-    const x = e.clientX, y = e.clientY;
-    chrome.runtime.sendMessage({ kind: "word", text }, j => {
+    chrome.runtime.sendMessage({ kind: "word", text, say: !!say, hover: !!hover }, j => {
       if (chrome.runtime.lastError || !j || j.offline || j.error || !j.he || text !== last) return;
       show(`<div class="he">${esc(j.he)}</div>` + (j.rm ? `<div class="rm">${esc(j.rm)}</div>` : "") +
            `<div class="tr">${esc(j.tr)}</div>` + (j.root ? `<div class="rt">kök ${esc(j.root)}</div>` : "") +
-           `<div class="hint">çift tıkla → öğreticiye ekle</div>`, x, y);
+           `<div class="hint">tıkla → sesli oku · çift tıkla → öğreticiye ekle</div>`, x, y);
     });
+  }
+  // tıklayınca
+  document.addEventListener("click", e => {
+    if (e.button !== 0 || skip(e.target)) return;
+    const sel = String(window.getSelection() || "").trim();
+    const text = sel && sel.length < 60 && e.detail === 1 ? sel : wordAt(e.clientX, e.clientY);
+    if (!text) { hide(); return; }
+    lookup(text, e.clientX, e.clientY, true);
   }, true);
+  // fareyle üzerine gelip ~0.7 sn bekleyince
+  let hoverT = null, hx = 0, hy = 0, shownWord = "";
+  document.addEventListener("mousemove", e => {
+    if (Math.abs(e.clientX - hx) < 4 && Math.abs(e.clientY - hy) < 4) return;
+    hx = e.clientX; hy = e.clientY;
+    clearTimeout(hoverT);
+    if (skip(e.target) && !(e.target.closest && e.target.closest("a"))) return;
+    hoverT = setTimeout(() => {
+      const w = wordAt(hx, hy);
+      if (w && w.length > 1 && w !== shownWord) { shownWord = w; lookup(w, hx, hy, false, true); }
+      else if (!w) { shownWord = ""; }
+    }, 700);
+  }, { passive: true });
   document.addEventListener("dblclick", e => {
     if (skip(e.target)) return;
     const text = String(window.getSelection() || "").trim() || wordAt(e.clientX, e.clientY);

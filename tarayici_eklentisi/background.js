@@ -21,6 +21,11 @@ async function reinject() {
       chrome.scripting.executeScript({ target: { tabId: t.id }, files: ["content.js"] }).catch(() => {});
       chrome.scripting.executeScript({ target: { tabId: t.id }, files: ["main.js"], world: "MAIN" }).catch(() => {});
     }
+    const all = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+    for (const t of all) {
+      chrome.scripting.insertCSS({ target: { tabId: t.id }, files: ["word.css"] }).catch(() => {});
+      chrome.scripting.executeScript({ target: { tabId: t.id }, files: ["word.js"] }).catch(() => {});
+    }
   } catch (e) {}
 }
 chrome.runtime.onInstalled.addListener(reinject);
