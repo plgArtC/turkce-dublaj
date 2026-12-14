@@ -336,7 +336,7 @@ GRAM_RAW = """
 שלום|isim · eril tekil · selamlaşma
 קוראים|fiil · pa'al · şimdiki z. · eril çoğul (kalıp: "bana … diyorlar")
 לי|edat + zamir · ל + אני = bana
-אמרה|özel isim
+דניאל|özel isim
 אני|şahıs zamiri · 1. tekil · cinsiyetsiz
 מטורקיה|ön ek מ (-den) + özel isim
 מה|soru kelimesi

@@ -279,10 +279,6 @@ class Learner:
             try:
                 d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resim")
                 self._imgdir = d
-                z = os.path.join(d, "resim.zip")       # ilk çalıştırmada resimleri paketten çıkar
-                if os.path.exists(z) and not os.path.exists(os.path.join(d, "1f408.png")):
-                    import zipfile
-                    zipfile.ZipFile(z).extractall(d)
                 self._imgidx = json.load(open(os.path.join(d, "dizin.json"), encoding="utf-8"))
             except Exception:
                 self._imgidx = {}
@@ -436,6 +432,11 @@ class Subtitle(ctk.CTkToplevel):
                                   font=("Segoe UI", 11), fg_color="#2A2A36", hover_color="#3A3A48",
                                   text_color="#90CAF9", command=self.recover)
         self.rbtn.place(x=200, y=4)
+        self.mbtn = ctk.CTkButton(self, text="", width=96, height=22, corner_radius=11,
+                                  font=("Segoe UI", 11), fg_color="#2A2A36", hover_color="#3A3A48",
+                                  command=self.toggle_mute)
+        self.mbtn.place(x=302, y=4)
+        self._apply_mute()
         mk = lambda t, cmd: ctk.CTkButton(self, text=t, width=30, height=22, corner_radius=11, font=("Segoe UI", 12, "bold"),
                                           fg_color="#2A2A36", hover_color="#3A3A48", text_color="#C5CAE9", command=cmd)
         self.sc_minus = mk("A−", lambda: self._bump(-0.1))
@@ -464,15 +465,32 @@ class Subtitle(ctk.CTkToplevel):
                             text_color="#FFE082" if self.visible else "#9E9E9E")
         if self.visible:
             self.cv.place(x=0, y=30, relwidth=1, relheight=1, height=-30)
-            self.abtn.place(x=98, y=4); self.rbtn.place(x=200, y=4)
+            self.abtn.place(x=98, y=4); self.rbtn.place(x=200, y=4); self.mbtn.place(x=302, y=4)
             self._place_scale_btns()
             self._geom(self.h)
-            self.tbtn.lift(); self.abtn.lift(); self.rbtn.lift()
+            self.tbtn.lift(); self.abtn.lift(); self.rbtn.lift(); self.mbtn.lift()
         else:
             self.cv.place_forget()
-            self.abtn.place_forget(); self.rbtn.place_forget()
+            self.abtn.place_forget(); self.rbtn.place_forget(); self.mbtn.place_forget()
             self._place_scale_btns()
             self.geometry(f"98x30+{self.x}+{self.bottom - 30}")
+
+    def toggle_mute(self):
+        m = not self.app.cfg.get("dub_mute", False)
+        self.app.setc("dub_mute", m)
+        self._apply_mute()
+        if m:
+            try:
+                import sounddevice as sd
+                sd.stop()
+                self.app.engine.ducker.duck(False)
+            except Exception:
+                pass
+
+    def _apply_mute(self):
+        m = self.app.cfg.get("dub_mute", False)
+        self.mbtn.configure(text="🔇 Ses kapalı" if m else "🔊 Dublaj sesi",
+                            text_color="#EF9A9A" if m else "#A5D6A7")
 
     def recover(self):
         yt = getattr(self.app, "yt", None)

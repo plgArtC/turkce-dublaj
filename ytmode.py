@@ -220,6 +220,24 @@ def looks_turkish(text):
     words = set(re.findall(r"[a-zçğıöşü]+", t))
     return len(words & TR_WORDS) >= 2 or (len(re.findall(r"[çöü]", t)) >= 2)
 
+def _norm(t):
+    return re.sub(r"[^\w]+", " ", (t or "").lower()).strip()
+
+def same_text(a, b):
+    """Çeviri aslıyla neredeyse aynı mı? (kaynak zaten Türkçe demektir)"""
+    from difflib import SequenceMatcher
+    a, b = _norm(a), _norm(b)
+    return bool(a) and SequenceMatcher(None, a, b).ratio() >= 0.8
+
+def is_turkish_text(text):
+    """Metin büyük ihtimalle Türkçe mi? Kısa metinlerde temkinli."""
+    t = (text or "").lower()
+    w = re.findall(r"[a-zçğıöşü]+", t)
+    if len(w) < 3:
+        return False
+    hits = len(set(w) & TR_WORDS) + len(re.findall(r"[ğış]", t))
+    return hits >= 2 or looks_turkish(t) and len(w) >= 5
+
 def parse_caption_body(body):
     """Oynatıcının indirdiği altyazı (json3 ya da xml) -> [(start, dur, text)]"""
     body = body.strip()
@@ -363,10 +381,17 @@ class YTDubber:
         text = (d.get("text") or "").strip()[:80]
         if not text:
             return {}
+        if d.get("hover") and not self.app.cfg.get("word_hover", False):
+            return {"off": True}
+        if not d.get("hover") and not d.get("force") and not self.app.cfg.get("word_click", True):
+            return {"off": True}
         if not hasattr(self, "_wcache"):
             self._wcache = {}
         if text in self._wcache:
-            return self._wcache[text]
+            out = self._wcache[text]
+            if d.get("say") and out.get("he"):
+                self.app.learner.say(out["he"])
+            return out
         L = self.app.learner
         try:
             if re.search(LEARN_SCRIPT, text):
@@ -384,14 +409,16 @@ class YTDubber:
             except Exception:
                 pass
         except Exception as e:
-            out = {"error": str(e)}
+            log(f"KELİME çeviri hatası '{text}': {e!r}")
+            return {"error": str(e)}            # hatayı önbelleğe alma, sonra tekrar denensin
         self._wcache[text] = out
         if out.get("he"):
-            L.say(out["he"]) if self.app.cfg.get("click_say", True) else None
+            if d.get("say"):
+                L.say(out["he"])
         return out
 
     def on_word_add(self, d):
-        info = self.on_word(d)
+        info = self.on_word(dict(d, force=True, hover=False))
         if info.get("he"):
             self.app.post(lambda: self.app.study.add_screen_word(info))
             return {"ok": True}
@@ -585,6 +612,7 @@ class YTDubber:
         log(f"İŞLE: vid={vid} gen={gen}/{self.gen} label={label} is_tr={is_tr} parça={len(snips)}")
         self.loading = True
         self.loading_gen = gen
+        self._tr_hits = 0
         try:
             src = self.app.cfg.get("src_lang", "Otomatik")
             groups = group_sentences(snips)
@@ -632,12 +660,32 @@ class YTDubber:
                 for (sl, tl), gs in by.items():
                     translate_all(self.http, gs, sl, tl)
                     for g in gs:
+                        if tl == NATIVE and g.get("lang") != "he" and (
+                                (g.get("tr") and same_text(g["src"], g["tr"])) or is_turkish_text(g["src"])):
+                            # kaynak zaten Türkçe: Türkçeyi Türkçe seslendirme
+                            g["tr"] = g["src"]; g["silent"] = True
+                            self._tr_hits = getattr(self, "_tr_hits", 0) + 1
+                            continue
                         if not g.get("tr"):
                             g["fail"] = g.get("fail", 0) + 1
                             if g["fail"] >= 3:
                                 g["tr"] = g["src"]     # 3 kez olmadıysa aslını oku, takılıp kalma
                 if gen != self.gen:
                     continue
+                if getattr(self, "_tr_hits", 0) >= 4 and getattr(self, "_tr_switched", None) != gen:
+                    # birkaç cümle üst üste Türkçe çıktı: bütün videoyu Türkçe say
+                    self._tr_switched = gen
+                    he = self.app.cfg.get("tr_to_he", True)
+                    for g in groups:
+                        if g.get("lang") == "he":
+                            continue
+                        if he:
+                            g.pop("silent", None); g["tr"] = None
+                            g["lang"] = "he"; g["sl"], g["tl"] = NATIVE, LEARN
+                        else:
+                            g["tr"] = g["src"]; g["silent"] = True
+                    log(f"AKIL: video Türkçe anlaşıldı -> {'İbranice' if he else 'sadece altyazı'}")
+                    self.app.log_sys("Video Türkçe anlaşıldı: Türkçe seslendirme yapılmıyor" + (" (İbraniceye çevriliyor)." if he else "."))
                 self.progress["tr"] = sum(1 for g in groups if g.get("tr"))
             except Exception:
                 log("HATA çeviri işçisi\n" + traceback.format_exc())
@@ -795,7 +843,7 @@ class YTDubber:
                     self.eng.ducker.exe = self.eng.ducker.exe or "brave.exe"
                     self.eng.ducker.level = self.app.cfg["duck"] / 100.0
                     # sadece altyazı (Türkçe video + İbranice seslendirme kapalı): videonun sesine dokunma, ses çalma
-                    subs_only = cur.get("silent") or (cur.get("lang") == "he" and not self.app.cfg.get("tr_he_voice", True))
+                    subs_only = cur.get("silent") or (cur.get("lang") == "he" and not self.app.cfg.get("tr_he_voice", True)) or self.app.cfg.get("dub_mute", False)
                     if not subs_only:
                         self.eng.ducker.duck(True)
                     try:

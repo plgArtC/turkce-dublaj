@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Türkçe Dublaj — kişisel canlı dublaj + İbranice öğrenme programı
+Türkçe Dublaj — kişisel canlı dublaj programı
 Seçilen pencerenin (ör. Brave) sesini dinler -> Whisper (GPU) ile yazıya döker ->
 Türkçeye çevirir -> konuşanın ses tonuna göre (kadın/erkek, ince/kalın) Türkçe seslendirir.
 """
@@ -48,6 +48,9 @@ DEFAULTS = {
     "yt_priority": True,
     "tr_to_he": True,
     "tr_he_voice": True,
+    "dub_mute": False,
+    "word_click": True,
+    "word_hover": False,
     "sub_visible": True,
 }
 
@@ -394,7 +397,12 @@ class Engine:
                 continue
             if not text or HALLU.match(text) or len(text) < 2:
                 continue
-            if lang is None and getattr(info, "language", None) == NATIVE:
+            det = getattr(info, "language", None)
+            prob = getattr(info, "language_probability", 1.0) or 0
+            tr_like = ytmode.is_turkish_text(text)
+            if lang is not None and lang != NATIVE and tr_like and prob < 0.9:
+                continue    # kaynak dil elle seçilmiş ama konuşma Türkçe: Türkçeyi Türkçe okuma
+            if lang is None and (det == NATIVE or (tr_like and prob < 0.85)):
                 # Türkçe konuşma -> İbraniceye çevir (ayar kapalıysa atla)
                 if not self.cfg.get("tr_to_he", True):
                     continue
@@ -409,8 +417,8 @@ class Engine:
                 continue
             f0 = estimate_f0(audio)
             tr = self._translate(text, src)
-            if not tr:
-                continue
+            if not tr or ytmode.same_text(text, tr):
+                continue    # çeviri aslıyla aynı: zaten Türkçe, seslendirme
             voice = pick_voice(f0, self.cfg["voice_mode"], self.last_voice)
             self.last_voice = voice
             self.ui.log_pair(text, tr, voice[2], t_end)
@@ -431,6 +439,9 @@ class Engine:
         while True:
             text, voice, t_end = self.tts_q.get()
             if not self.running or self.yt_active:
+                continue
+            if self.cfg.get("dub_mute", False):
+                self.ducker.duck(False)
                 continue
             backlog = self.tts_q.qsize() + self.play_q.qsize()
             rate = int(self.cfg["rate"]) + min(backlog * 15, 45)   # geride kalınca hızlan
@@ -574,6 +585,15 @@ class App(ctk.CTk):
                       progress_color=ACCENT, command=lambda: self.setc("tr_he_voice", self.trhevv.get())
                       ).pack(anchor="w", padx=16, pady=(4, 0))
         ctk.CTkLabel(left, text="Türkçe konuşmayı / altyazıyı İbraniceye çevirir.\nÖğrenme altyazısı açıksa renkli eşleşmeyle gösterir.",
+                     font=("Segoe UI", 11), text_color="#8A8A96", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 4))
+
+        self.wclickv = ctk.BooleanVar(value=self.cfg.get("word_click", True))
+        self.whoverv = ctk.BooleanVar(value=self.cfg.get("word_hover", False))
+        ctk.CTkSwitch(left, text="Kelimeye tıklayınca İbranicesini göster", variable=self.wclickv, progress_color=ACCENT,
+                      command=lambda: self.setc("word_click", self.wclickv.get())).pack(anchor="w", padx=16, pady=(10, 0))
+        ctk.CTkSwitch(left, text="Fare üzerine gelince göster (tıklamadan)", variable=self.whoverv, progress_color=ACCENT,
+                      command=lambda: self.setc("word_hover", self.whoverv.get())).pack(anchor="w", padx=16, pady=(4, 0))
+        ctk.CTkLabel(left, text="Tarayıcıdaki herhangi bir yazı için geçerli.",
                      font=("Segoe UI", 11), text_color="#8A8A96", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 4))
 
         ctk.CTkLabel(left, text="DİNLEME MODU AYARI (ekran kartı)", font=("Segoe UI", 11, "bold"), text_color=ACCENT,
@@ -784,7 +804,7 @@ class App(ctk.CTk):
             self.yt.start_session()
 
     def install_ext(self):
-        d = os.path.join(APP_DIR, "tarayici_eklentisi")
+        d = os.path.join(APP_DIR, "brave_eklenti")
         try:
             ext_url = BROWSER_URLS.get(self.cfg.get("window_exe", "brave.exe").lower(), "chrome://extensions")
             self.clipboard_clear(); self.clipboard_append(ext_url)
