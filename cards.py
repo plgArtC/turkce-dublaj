@@ -9,6 +9,7 @@ Kelime Kartları — kategorili, büyük ve tıklanabilir kartlar
 Kısayollar: Boşluk/tıklama = çevir · 1 Bilemedim · 2 Zor · 3 Bildim · ← → önceki/sonraki
 """
 import time, random, datetime, re
+import tema as T
 import tkinter as tk
 import customtkinter as ctk
 from kelimeler import WORDS, KATEGORILER
@@ -64,12 +65,12 @@ class CardStudy:
                   "Selamlaşma ve kalıplar"]:
             label = {"Edat ve bağlaçlar": "Edat/Bağlaç", "Selamlaşma ve kalıplar": "Kalıplar", ALL: "Hepsi",
                      "Soru kelimeleri": "Soru"}.get(c, c)
-            b = ctk.CTkButton(chips, text=label, height=28, width=10, corner_radius=14, font=("Segoe UI", 12, "bold"),
+            b = ctk.CTkButton(chips, text=label, height=28, width=10, corner_radius=14, font=(T.UI, 12, "bold"),
                               fg_color="#2A2F45", hover_color="#3A4060",
                               command=lambda c=c: self.set_cat(c))
             b.pack(side="left", padx=3)
             self.chip_btns[c] = b
-        self.stat = ctk.CTkLabel(self.frame, text="", font=("Segoe UI", 12), text_color="#9AA3B5")
+        self.stat = ctk.CTkLabel(self.frame, text="", font=(T.UI, 12), text_color="#9AA3B5")
         self.stat.pack(fill="x", padx=16)
 
         self.cv = tk.Canvas(self.frame, bg=BG, highlightthickness=0, bd=0)
@@ -309,13 +310,13 @@ class CardStudy:
         w = self.cur
         if not w:
             cv.create_text(W // 2, H // 2, text="Bu kategoride kelime yok.\nCümlelerde '＋ kart' ya da '＋ Kelime' ile ekleyebilirsin.",
-                           font=("Segoe UI", 16), fill="#9AA3B5", justify="center")
+                           font=(T.UI, 16), fill="#9AA3B5", justify="center")
             return
         # kart boyutu ekrana göre; tüm yazılar kartla orantılı büyür
         strip = 96 if H > 520 else 0                     # alttaki küçük kartlar şeridi
         cw = int(min(W - 200, 980)); ch = int(min(H - 40 - strip, 600))
         self.k = k = max(0.75, min(1.9, ch / 420))
-        F = lambda s, *st: ("Segoe UI", max(8, int(s * k)), *st)
+        F = lambda s, *st: (T.UI, max(8, int(s * k)), *st)
         FS = lambda s: ("Segoe UI Semibold", max(10, int(s * k)))
         cw2 = max(8, int(cw * scale))
         x0, y0 = (W - cw2) // 2, 12
@@ -437,11 +438,11 @@ class CardStudy:
             self._rrect(x, y, x + mw, y + mh, 12, fill=fill, outline=CAT_COLOR.get(it.get("cat"), "#5C6BC0") if cur else "#2F3550",
                         width=2 if cur else 1, tags=(tag,))
             cv.create_text(x + mw / 2, y + 22, text=it["he"], font=("Segoe UI Semibold", 17), fill="#F5F7FA", tags=(tag,))
-            cv.create_text(x + mw / 2, y + 50, text=it["tr"].split(";")[0][:18], font=("Segoe UI", 10), fill="#FFD54F",
+            cv.create_text(x + mw / 2, y + 50, text=it["tr"].split(";")[0][:18], font=(T.UI, 10), fill="#FFD54F",
                            tags=(tag,))
             st = srs.get(it["he"])
             if st:
-                cv.create_text(x + mw - 8, y + 8, text="●" * min(3, 1 + st["box"] // 2), font=("Segoe UI", 7),
+                cv.create_text(x + mw - 8, y + 8, text="●" * min(3, 1 + st["box"] // 2), font=(T.UI, 7),
                                fill="#81C784", anchor="ne", tags=(tag,))
             cv.tag_bind(tag, "<Button-1>", lambda e, it=it: self._goto(it))
             cv.tag_bind(tag, "<Enter>", lambda e: cv.configure(cursor="hand2"))

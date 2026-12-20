@@ -1,4 +1,6 @@
-# 🎙 Türkçe Dublaj — canlı dublaj + İbranice öğrenme
+# 🎙 İbranice Türkçe Öğren Dublaj — canlı dublaj + İbranice/Türkçe öğrenme
+
+*(eski adı: Türkçe Dublaj)*
 
 **TR:** Tarayıcıda izlediğin YouTube (veya herhangi bir) videoyu **anında Türkçe seslendiren**, altyazıyı
 **İbranice öğrenme dersine** dönüştüren ücretsiz, açık kaynak Windows programı.
@@ -21,16 +23,45 @@ subtitles into **language‑learning lessons** (Turkish ↔ Hebrew by default �
 - **Türkçe video → İbranice** çeviri ve (isteğe bağlı) İbranice seslendirme.
 - Çeviri okunurken video sesini kısar, hız ayarı (Uygula düğmeli), F9 ile aç/kapat.
 - Aşamalı ve kendini denetleyen iş sırası: altyazı → çeviri → ses → çalma; denetçi işçileri izler, takılırsa yeniden başlatır.
-- **⟳ Toparlan** düğmesi, sekme değişince otomatik toparlanma.
+- **⟳ Toparlan** düğmesi, sekme değişince otomatik toparlanma. **🔊/🔇** düğmesi ile dublaj sesini anında kes.
+- **Akıllı hız:** Seslendirme, cümlenin videoya sığması için gereken hızı önceki cümlelerden öğrenir ve baştan doğru hızla üretir.
+- **Hız (v3):** Kalıcı çeviri önbelleği (bir kez çevrilen anında gelir), açık tutulan bağlantı, Silero VAD ile daha temiz
+  ve hızlı tanıma, YouTube Shorts desteği. Türkçe videoyu Türkçe seslendirmez (dil tespiti).
+
+### ✂ Ekran alıntısından çeviri (v3)
+- **✂ / F8:** Ekranın herhangi bir yerini fareyle seç → yazıyı **Windows OCR** okur (bilgisayarda, hızlı, ücretsiz).
+  İngilizce / İbranice → Türkçe, Türkçe → İbranice. Çeviri **sesli okunur**, seçilen yerin yanında kart olarak çıkar,
+  log'a yazılır, kesilen görüntü **panoya** kopyalanır (Ctrl+V).
+- **Tarayıcıda Alt + sürükle:** Seçilen alan çevrilir; sayfa yazısıysa doğrudan okunur, resim/video ise OCR'a gider.
+- İlk kurulumda **`OCR_KUR.bat`** çalıştır (Pillow, Windows OCR bağlantısı ve İngilizce/Türkçe/İbranice OCR dil paketleri).
+
+### 📊 Sistem sekmesi (v3)
+- CPU, GPU, RAM ve internet için canlı grafik, internet gecikmesi, programın kendi bellek/çeviri durumu.
+- **🧹 Hızlı tazele:** boşta bekleyen RAM'i geri al, 1 günden eski geçici dosyaları sil, DNS önbelleğini yenile
+  (belge/ayar silinmez, önce onay sorar). Program kendi çöpünü düzenli toplar, kullanılmayan ses modelini ekran kartından boşaltır.
 
 ### İbranice öğrenme
-- **Öğrenme altyazısı:** Türkçe cümle + İbranicesi; eşleşen kelimeler aynı renkte, İbranice kelimenin
-  üstünde Türkçe anlamı, altında okunuşu. Üstüne gelince sesli okur. Tek ayarla büyüt/küçült (A− / A+).
+- **Öğrenme altyazısı (v3):** Her İbranice kelimenin hemen altında Türkçe anlamı ve okunuşu, altında cümlenin Türkçesi;
+  eşleşen kelimeler aynı renkte. Üstüne gelince sesli okur, Türkçe karşılığı parlar. İçeriğe göre boyutlanan sade panel,
+  araç çubuğu sadece fare üstündeyken; küçültünce tutamaklı mini çubuk (yeri hatırlanır). A− / A+ ile ölçek.
+  Okunurluk ayarları (altyazı aracında ve Ayarlar'da, ikisi aynı ayar): **Renkli / düz beyaz** yazı, arka plan saydamlığı,
+  **kutusuz** (sadece dış hatlı yazı) mod, yazı parlaklığı.
 - **Öğretici sekmesi:** Dilbilim ilkelerine göre seçilmiş **100 hazır cümle** (sıklık + kalıp öğrenme),
   kendi cümlelerin, altyazıdan / ekrandan gelenler, favoriler. Kelime bilgisi: tür, cinsiyet, zaman, **kök (שורש)**, resim.
 - **Kelime kartları:** Aralıklı tekrar (Leitner), 4 mod (Tanı / Hatırla / Dinle / Test), kök ailesi, örnek cümle,
   günlük hedef ve seri. **21 kategoride ~600 kelime** (fiil, zamir, edat, sıfat, zarf, soru + konular), kart karta tıklayınca çevrilir ve okunur.
-- **Tarayıcıda tıkla → çeviri:** Herhangi bir sitede kelimeye tıkla, şeffaf kutuda İbranicesi çıksın; çift tıkla → öğreticiye eklensin.
+- **Tarayıcıda kelime bilgisi:** Herhangi bir sitede **Shift** basılıyken farenin altındaki kelimenin İbranicesi + sesi
+  (ayarlardan Tıklama / Üzerine gelince de seçilebilir). Fare bir kelimede durunca çeviri ve sesi önden hazırlanır,
+  Shift'e basınca anında çıkar. Çift tıkla → öğreticiye eklensin.
+
+
+### 🗂 Arşiv ve 📜 Kutsal metinler (v3.3)
+- **Arşiv:** Ekran alıntıları (görüntü + yazı + çeviri) "Son alıntılar"a düşer (en çok 40 / 3 gün, sonra kendiliğinden silinir);
+  📌 ile arşive attıkların kalıcıdır. Çeviri kartı okuma bitince 1 sn sonra kibarca kapanır, her yerinden taşınabilir.
+- **Kutsal metinler (Sefaria):** Tora, Tanah, Tehillim, Mişna, Pirkei Avot, Talmud, Zohar, Sefer Yetzira, Kabala (Sefirot)
+  kaynaklarından rastgele ya da konuya göre (ör. "sevgi", "Musa", "sefirot") İbranice metin çeker, Türkçeye çevirir,
+  önce İbranicesini sonra Türkçesini sesli okur. ⏮/⏭ ile sırayla gez, "Sırayla devam" açıkken kendiliğinden ilerler;
+  son 10 metin yan listede (internetsiz de açılır). Metinler [Sefaria](https://www.sefaria.org) açık kütüphanesinden gelir.
 
 ---
 
@@ -43,7 +74,7 @@ subtitles into **language‑learning lessons** (Turkish ↔ Hebrew by default �
 ## 📦 Kurulum
 1. Depoyu indir (**Code → Download ZIP**) ve hızlı bir diske çıkar (ör. `D:\TurkceDublaj`).
 2. **`KUR.bat`**'a çift tıkla. Python 3.11, paketler ve ses tanıma modeli (~1.6 GB, bir kerelik) kurulur.
-   Masaüstünde **Türkçe Dublaj** kısayolu oluşur.
+   Masaüstünde **İbranice Türkçe Öğren Dublaj** kısayolu oluşur. Ekran alıntısı çevirisi için ardından **`OCR_KUR.bat`** (yönetici izni ister).
 3. Programı aç → altta **“Tarayıcı eklentisini kur”** → çıkan adımlar:
    - Brave: `brave://extensions` · Chrome: `chrome://extensions` · Opera: `opera://extensions` · Edge: `edge://extensions`
    - **Geliştirici modu**nu aç → **Paketlenmemiş öğe yükle** → `tarayici_eklentisi` klasörünü seç → YouTube sekmesini yenile.

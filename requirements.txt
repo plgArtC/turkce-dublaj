@@ -12,3 +12,5 @@ nvidia-cublas-cu12
 nvidia-cudnn-cu12==9.*
 youtube-transcript-api>=1.2.0
 yt-dlp
+pillow
+nvidia-ml-py

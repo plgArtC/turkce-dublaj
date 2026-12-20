@@ -14,6 +14,7 @@ Tasarım ilkeleri (öğrenme araştırmasından):
  * Aktif hatırlama + aralıklı tekrar (testing effect, Leitner): kartlarda önce sor, sonra göster.
 """
 import os, json, re, time, random, threading
+import tema as T
 import tkinter as tk
 import customtkinter as ctk
 from learn import core, PALETTE
@@ -31,8 +32,8 @@ TINT = {"ready": ("#1A1E33", "#7C8CFF", "Hazır cümle"),
         "sub": ("#2A2214", "#FFB74D", "Altyazıdan"),
         "screen": ("#2A1630", "#CE93D8", "Ekrandan")}
 HE_FONT = ("Segoe UI Semibold", 40)
-TR_FONT = ("Segoe UI", 24)
-RM_FONT = ("Segoe UI", 12)
+TR_FONT = (T.UI, 24)
+RM_FONT = (T.UI, 12)
 
 def blend(c1, c2, a):
     c1 = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
@@ -108,7 +109,7 @@ class StudyTab:
 
         add = ctk.CTkFrame(parent, fg_color="transparent"); add.pack(fill="x", padx=8, pady=(0, 6))
         self.entry = ctk.CTkEntry(add, placeholder_text="Türkçe ya da İbranice yaz → '＋ Cümle' derse dönüştürür, '＋ Kelime' kelime kartlarına ekler",
-                                  height=36, font=("Segoe UI", 14))
+                                  height=36, font=(T.UI, 14))
         self.entry.pack(side="left", fill="x", expand=True)
         self.entry.bind("<Return>", lambda e: self.add_from_entry())
         ctk.CTkButton(add, text="＋ Cümle", width=96, height=36, fg_color=ACCENT, hover_color="#C62828",
@@ -121,9 +122,9 @@ class StudyTab:
                                  border_color=TINT["ready"][1])
         self.card.pack(fill="both", expand=True, padx=8, pady=4)
         head = ctk.CTkFrame(self.card, fg_color="transparent"); head.pack(fill="x", padx=14, pady=(10, 0))
-        self.badge = ctk.CTkLabel(head, text="", font=("Segoe UI", 12, "bold"))
+        self.badge = ctk.CTkLabel(head, text="", font=(T.UI, 12, "bold"))
         self.badge.pack(side="left")
-        self.note = ctk.CTkLabel(head, text="", font=("Segoe UI", 12), text_color=DIM)
+        self.note = ctk.CTkLabel(head, text="", font=(T.UI, 12), text_color=DIM)
         self.note.pack(side="left", padx=12)
         self.del_btn = ctk.CTkButton(head, text="🗑", width=34, fg_color="transparent", hover_color="#3A2A2A",
                                      command=self.delete_current)
@@ -138,7 +139,7 @@ class StudyTab:
         nav = ctk.CTkFrame(parent, fg_color="transparent"); nav.pack(fill="x", padx=8, pady=(2, 6))
         ctk.CTkButton(nav, text="◀  Önceki", width=110, fg_color="#2A2A36", hover_color="#3A3A48",
                       command=lambda: self.move(-1)).pack(side="left")
-        self.count = ctk.CTkLabel(nav, text="", font=("Segoe UI", 13), text_color=DIM)
+        self.count = ctk.CTkLabel(nav, text="", font=(T.UI, 13), text_color=DIM)
         self.count.pack(side="left", expand=True)
         ctk.CTkButton(nav, text="Sonraki  ▶", width=110, fg_color="#2A2A36", hover_color="#3A3A48",
                       command=lambda: self.move(1)).pack(side="right")
@@ -147,11 +148,11 @@ class StudyTab:
         self.fc = ctk.CTkFrame(parent, corner_radius=16, fg_color="#1B1B26")
         self.fc_word = ctk.CTkLabel(self.fc, text="", font=("Segoe UI Semibold", 64), text_color=TXT)
         self.fc_word.pack(pady=(40, 6))
-        self.fc_rm = ctk.CTkLabel(self.fc, text="", font=("Segoe UI", 18), text_color=DIM)
+        self.fc_rm = ctk.CTkLabel(self.fc, text="", font=(T.UI, 18), text_color=DIM)
         self.fc_rm.pack()
-        self.fc_mean = ctk.CTkLabel(self.fc, text="", font=("Segoe UI", 26, "bold"), text_color="#FFE082")
+        self.fc_mean = ctk.CTkLabel(self.fc, text="", font=(T.UI, 26, "bold"), text_color="#FFE082")
         self.fc_mean.pack(pady=(14, 2))
-        self.fc_ex = ctk.CTkLabel(self.fc, text="", font=("Segoe UI", 14), text_color=DIM, wraplength=700)
+        self.fc_ex = ctk.CTkLabel(self.fc, text="", font=(T.UI, 14), text_color=DIM, wraplength=700)
         self.fc_ex.pack()
         b = ctk.CTkFrame(self.fc, fg_color="transparent"); b.pack(side="bottom", pady=20)
         ctk.CTkButton(b, text="🔊", width=50, fg_color="#2A2A36", command=lambda: self.fc_cur and self.learner.say(self.fc_cur["he"])).pack(side="left", padx=6)
@@ -163,7 +164,7 @@ class StudyTab:
                       command=lambda: self.fc_answer(True)).pack(side="left", padx=6)
         ctk.CTkButton(b, text="Kartı sil", width=90, fg_color="transparent", hover_color="#3A2A2A",
                       command=self.fc_delete).pack(side="left", padx=6)
-        self.fc_info = ctk.CTkLabel(self.fc, text="", font=("Segoe UI", 12), text_color=DIM)
+        self.fc_info = ctk.CTkLabel(self.fc, text="", font=(T.UI, 12), text_color=DIM)
         self.fc_info.pack(side="bottom")
         self.fc_cur = None
         self.in_cards = False
@@ -297,7 +298,7 @@ class StudyTab:
         self.res = None
         self.cv.delete("all")
         if not it:
-            self.cv.create_text(20, 20, anchor="nw", fill=DIM, font=("Segoe UI", 15),
+            self.cv.create_text(20, 20, anchor="nw", fill=DIM, font=(T.UI, 15),
                                 text="Burada henüz cümle yok.\nYukarıdan cümle yaz ya da altyazıdaki '＋ Öğreticiye' düğmesini kullan.")
             self._head(None); return
         self._head(it)
@@ -305,7 +306,7 @@ class StudyTab:
         if a:
             self.res = a; self._drawn = None; self.redraw()
         else:
-            self.cv.create_text(20, 20, anchor="nw", fill=DIM, font=("Segoe UI", 15), text="Hazırlanıyor…")
+            self.cv.create_text(20, 20, anchor="nw", fill=DIM, font=(T.UI, 15), text="Hazırlanıyor…")
             def work(it=it):
                 try:
                     a = self._analyze(it)
@@ -328,7 +329,7 @@ class StudyTab:
             return
         if "error" in a:
             self.cv.delete("all")
-            self.cv.create_text(20, 20, anchor="nw", fill="#FF8A80", font=("Segoe UI", 14),
+            self.cv.create_text(20, 20, anchor="nw", fill="#FF8A80", font=(T.UI, 14),
                                 text=f"Çeviri alınamadı (internet?): {a['error']}")
             return
         self.res = a
@@ -426,14 +427,14 @@ class StudyTab:
             cx = (b[0] + b[2]) // 2
             g = re.split(r"[;,(]", res["gloss"][i] or "")[0].strip()
             if g:   # İbranice kelimenin üstünde Türkçe anlamı
-                cv.create_text(cx, b[1] + 4, text=g[:24], font=("Segoe UI", 12, "bold"),
+                cv.create_text(cx, b[1] + 4, text=g[:24], font=(T.UI, 12, "bold"),
                                fill=self.hcol[i] if i in pairs else "#FFD54F", anchor="s")
             if res["rm"][i]:
                 cv.create_text(cx, b[3] + 4, text=res["rm"][i], font=RM_FONT, fill="#9AA3B5", anchor="n")
             c = res["he_core"][i]
             if c:
                 on = c in cards
-                cv.create_text(cx, b[3] + 24, text="★ kartta" if on else "＋ kart", font=("Segoe UI", 10),
+                cv.create_text(cx, b[3] + 24, text="★ kartta" if on else "＋ kart", font=(T.UI, 10),
                                fill="#81C784" if on else "#596072", anchor="n", tags=(f"c{i}",))
                 cv.tag_bind(f"c{i}", "<Button-1>", lambda e, i=i: self.toggle_card(i))
                 cv.tag_bind(f"c{i}", "<Enter>", lambda e, i=i: cv.itemconfigure(f"c{i}", fill="#C5CAE9"))
@@ -457,8 +458,8 @@ class StudyTab:
         # cümleyi baştan sona oku (solda)
         cy = (hb[0][1] + hb[0][3]) // 2 if hb and hb[0] else y2
         self._rrect(22, cy - 26, 74, cy + 26, 26, fill="#262A3E", outline="#3F4766", tags=("say",))
-        cv.create_text(48, cy, text="▶", font=("Segoe UI", 17), fill="#FFE082", tags=("say",))
-        cv.create_text(48, cy + 40, text="dinle", font=("Segoe UI", 10), fill="#596072")
+        cv.create_text(48, cy, text="▶", font=(T.UI, 17), fill="#FFE082", tags=("say",))
+        cv.create_text(48, cy + 40, text="dinle", font=(T.UI, 10), fill="#596072")
         cv.tag_bind("say", "<Button-1>", lambda e: self.learner.say(res["he_full"]))
         for i in range(len(res["he"])):
             cv.tag_bind(f"h{i}", "<Enter>", lambda e, i=i: self.hover_he(i, True, e))
@@ -499,12 +500,12 @@ class StudyTab:
         cx = x + cw // 2
         cv.create_text(cx, y + 14, text=w["he"], font=("Segoe UI Semibold", 26), fill=f("#F5F7FA"), anchor="n",
                        tags=(f"wc{n}", "wc"))
-        cv.create_text(cx, y + 58, text=w.get("rm", ""), font=("Segoe UI", 12, "italic"), fill=f("#9FA8DA"),
+        cv.create_text(cx, y + 58, text=w.get("rm", ""), font=(T.UI, 12, "italic"), fill=f("#9FA8DA"),
                        anchor="n", tags=(f"wc{n}", "wc"))
-        cv.create_text(cx, y + 79, text=w.get("tr", ""), font=("Segoe UI", 14, "bold"), fill=f("#FFD54F"),
+        cv.create_text(cx, y + 79, text=w.get("tr", ""), font=(T.UI, 14, "bold"), fill=f("#FFD54F"),
                        anchor="n", tags=(f"wc{n}", "wc"), width=cw - 20)
         if w.get("root"):
-            cv.create_text(x + cw - 10, y + ch - 8, text=w["root"], font=("Segoe UI", 10), fill=f("#80CBC4", 0.8),
+            cv.create_text(x + cw - 10, y + ch - 8, text=w["root"], font=(T.UI, 10), fill=f("#80CBC4", 0.8),
                            anchor="se", tags=(f"wc{n}", "wc"))
         cv.tag_bind(f"wc{n}", "<Enter>", lambda e, w=w: self.learner.say(w["he"]))
 
@@ -567,7 +568,7 @@ class StudyTab:
     def _panel_idle(self):
         x0, y0, pw, ph = self._panel_box()
         self.cv.create_text(x0 + pw // 2, y0 + ph // 2, text="Bir kelimenin üstüne gel:\nkelime türü, cinsiyet, zaman, kök ve resmi burada görünür",
-                            font=("Segoe UI", 12), fill="#5E6680", justify="center", tags=("panel",))
+                            font=(T.UI, 12), fill="#5E6680", justify="center", tags=("panel",))
 
     def show_panel(self, he, rm, mean, gram, root, img_words):
         cv = self.cv
@@ -587,13 +588,13 @@ class StudyTab:
         cv.create_text(tx, y0 + 16, text=he, font=("Segoe UI Semibold", 28), fill="#FFFFFF", anchor="nw", tags=("panel",))
         b = cv.bbox(cv.find_withtag("panel")[-1])
         if rm:
-            cv.create_text(b[2] + 12, b[3] - 8, text=f"[{rm}]", font=("Segoe UI", 13), fill="#9AA3B5", anchor="sw", tags=("panel",))
+            cv.create_text(b[2] + 12, b[3] - 8, text=f"[{rm}]", font=(T.UI, 13), fill="#9AA3B5", anchor="sw", tags=("panel",))
         y = b[3] + 4
         if mean:
-            cv.create_text(tx, y, text=mean, font=("Segoe UI", 14, "bold"), fill="#FFE082", anchor="nw", tags=("panel",))
+            cv.create_text(tx, y, text=mean, font=(T.UI, 14, "bold"), fill="#FFE082", anchor="nw", tags=("panel",))
             y += 24
         if gram:
-            cv.create_text(tx, y, text=gram, font=("Segoe UI", 12), fill="#C5CAE9", anchor="nw", tags=("panel",),
+            cv.create_text(tx, y, text=gram, font=(T.UI, 12), fill="#C5CAE9", anchor="nw", tags=("panel",),
                            width=pw - (tx - x0) - 16)
             y += 22
         self._panel_root = cv.create_text(tx, y, text=(f"kök  {root_text(root)}" if root else "kök  …"),
@@ -745,7 +746,7 @@ class StudyTab:
         cv = self.cv
         cv.delete("tip")
         x, y = self.tip_xy
-        fonts = {"he": ("Segoe UI Semibold", 22), "rm": ("Segoe UI", 11), "mean": ("Segoe UI", 13, "bold"),
+        fonts = {"he": ("Segoe UI Semibold", 22), "rm": (T.UI, 11), "mean": (T.UI, 13, "bold"),
                  "root": ("Segoe UI Semibold", 12)}
         colors = {"he": "#FFFFFF", "rm": "#9AA3B5", "mean": "#FFE082", "root": "#80CBC4"}
         lines = [(t, k) for t, k in lines if t]

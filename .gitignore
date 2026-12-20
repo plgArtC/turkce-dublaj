@@ -7,3 +7,6 @@ ogrenme.json.tmp
 hata_log.txt
 *.log
 resim/*.png
+alintilar/
+sefaria_gecmis.json
+ceviri_onbellek.json

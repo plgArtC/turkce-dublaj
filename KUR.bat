@@ -32,7 +32,7 @@ echo  Ses tanima modeli indiriliyor (yaklasik 1.6 GB, bir kerelik)...
 python -c "from faster_whisper import download_model; download_model('large-v3-turbo')"
 echo.
 echo  Masaustu kisayolu olusturuluyor...
-powershell -NoProfile -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\Turkce Dublaj.lnk');$s.TargetPath='%~dp0venv\Scripts\pythonw.exe';$s.Arguments='\"%~dp0dublaj.py\"';$s.WorkingDirectory='%~dp0';$s.IconLocation='%SystemRoot%\System32\SHELL32.dll,168';$s.Save()"
+powershell -NoProfile -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\Ibranice Turkce Ogren Dublaj.lnk');$s.TargetPath='%~dp0venv\Scripts\pythonw.exe';$s.Arguments='\"%~dp0dublaj.py\"';$s.WorkingDirectory='%~dp0';$s.IconLocation='%SystemRoot%\System32\SHELL32.dll,168';$s.Save()"
 echo.
 echo  === KURULUM TAMAM ===  Masaustundeki "Turkce Dublaj" ile ac.
 pause

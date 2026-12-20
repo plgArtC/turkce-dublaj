@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Türkçe Dublaj — kişisel canlı dublaj programı
+İbranice Türkçe Öğren Dublaj — canlı dublaj + İbranice/Türkçe öğrenme programı
 Seçilen pencerenin (ör. Brave) sesini dinler -> Whisper (GPU) ile yazıya döker ->
 Türkçeye çevirir -> konuşanın ses tonuna göre (kadın/erkek, ince/kalın) Türkçe seslendirir.
 """
@@ -28,6 +28,7 @@ import psutil
 import customtkinter as ctk
 sys.path.insert(0, APP_DIR)
 import ytmode
+import tema as T
 
 SR = 16000
 FRAME = 480  # 30 ms
@@ -39,7 +40,6 @@ DEFAULTS = {
     "voice_mode": "Karakterlere göre",
     "rate": 10,
     "duck": 25,
-    "subtitle": True,
     "volume": 100,
     "mode": "Otomatik",
     "learn_he": False,
@@ -49,9 +49,14 @@ DEFAULTS = {
     "tr_to_he": True,
     "tr_he_voice": True,
     "dub_mute": False,
-    "word_click": True,
-    "word_hover": False,
+    "word_mode": "shift",
+    "alt_snip": True,
+    "snip_voice": True,
     "sub_visible": True,
+    "sub_alpha": 0.95,
+    "sub_bg": True,
+    "sub_color": True,
+    "sub_bright": 1.0,
 }
 
 def load_cfg():
@@ -353,7 +358,8 @@ class Engine:
                     silent = 0 if is_sp else silent + 1
                     dur = len(buf) * FRAME / SR
                     # cümle sonu: 0.45 sn sessizlik ya da 7 sn dolunca böl
-                    if silent >= 15 or dur >= 7.0 or (dur > 3.5 and silent >= 8):
+                    # cümle sonu: 0.36 sn sessizlik ya da 6.5 sn dolunca böl (uzun cümlede daha erken)
+                    if silent >= 12 or dur >= 6.5 or (dur > 3.0 and silent >= 7):
                         audio = np.concatenate(buf)
                         speaking = False
                         buf = []
@@ -387,9 +393,20 @@ class Engine:
             src = self.cfg["src_lang"]
             lang = {"İngilizce": "en", "İbranice": "he"}.get(src)
             try:
-                segs, info = self.model.transcribe(audio, language=lang, beam_size=1, best_of=1, temperature=0.0,
-                                                   condition_on_previous_text=False, without_timestamps=True,
-                                                   vad_filter=False, no_speech_threshold=0.6)
+                kw = dict(language=lang, beam_size=1, best_of=1, temperature=0.0, condition_on_previous_text=False,
+                          without_timestamps=True, no_speech_threshold=0.6)
+                if getattr(self, "vad_ok", True):
+                    try:   # Silero VAD: sessiz/gürültü kısımlarını atar -> daha hızlı, uydurma cümle yok
+                        segs, info = self.model.transcribe(audio, vad_filter=True, vad_parameters={
+                            "min_silence_duration_ms": 300, "speech_pad_ms": 200}, **kw)
+                        segs = list(segs)
+                    except Exception as e:
+                        self.vad_ok = False
+                        self.ui.log_sys(f"VAD kapatıldı ({e}); normal tanımaya geçildi.")
+                        segs, info = self.model.transcribe(audio, **kw)
+                else:
+                    segs, info = self.model.transcribe(audio, **kw)
+                self.last_asr = time.time()
                 segs = [s for s in segs if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)]
                 text = " ".join(s.text.strip() for s in segs).strip()
             except Exception as e:
@@ -475,18 +492,20 @@ class Engine:
 from learn import Subtitle
 
 # ---------------------------------------------------------------- arayüz
-ACCENT = "#E53935"
+APP_NAME = "İbranice Türkçe Öğren Dublaj"
+ACCENT = "#E5484D"
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
+        T.init(self)
         ctk.set_appearance_mode("dark")
         self.cfg = load_cfg()
         if not self.cfg.get("rate_v3"):          # yeni varsayılan: 1.10x
             self.cfg["rate"] = 10; self.cfg["rate_v3"] = True; save_cfg(self.cfg)
-        self.title("Türkçe Dublaj")
-        self.geometry("1020x660")
-        self.minsize(880, 560)
-        self.configure(fg_color="#121218")
+        self.title(APP_NAME)
+        self.geometry("1200x760")
+        self.minsize(980, 620)
+        self.configure(fg_color="#0F1015")
         self.windows = []
         self.sub = None
         self._uiq = queue.Queue()
@@ -495,24 +514,32 @@ class App(ctk.CTk):
 
         head = ctk.CTkFrame(self, fg_color="transparent")
         head.pack(fill="x", padx=20, pady=(16, 4))
-        ctk.CTkLabel(head, text="🎙  Türkçe Dublaj", font=("Segoe UI", 26, "bold")).pack(side="left")
-        self.lat = ctk.CTkLabel(head, text="", font=("Segoe UI", 13), text_color="#9E9E9E")
-        self.lat.pack(side="right")
+        ctk.CTkLabel(head, text="🎙  " + APP_NAME, font=T.f(24, "bold")).pack(side="left")
+        ctk.CTkLabel(head, text="v3.3", font=T.f(12, "bold"), text_color=ACCENT).pack(side="left", padx=(8, 0), pady=(8, 0))
+        ctk.CTkButton(head, text="✂  Ekrandan çevir  (F8)", height=34, corner_radius=10, font=T.f(13, "bold"),
+                      fg_color="#22304A", hover_color="#2C3E5E", text_color="#9FD0FF",
+                      command=self.snip).pack(side="right")
+        self.lat = ctk.CTkLabel(head, text="", font=T.f(12), text_color="#9A9DB0")
+        self.lat.pack(side="right", padx=14)
 
-        tabs = ctk.CTkTabview(self, fg_color="#1A1A22", segmented_button_selected_color=ACCENT,
-                              segmented_button_selected_hover_color="#C62828")
+        tabs = ctk.CTkTabview(self, fg_color="#15161D", segmented_button_selected_color=ACCENT,
+                              segmented_button_selected_hover_color="#CC3B40")
         tabs.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        self.tabs = tabs
         t1 = tabs.add("🎧  Canlı Dublaj")
         t2 = tabs.add("✡  İbranice Çalışma")
-        self.t2 = t2
+        t5 = tabs.add("📜  Kutsal metinler")
+        t4 = tabs.add("🗂  Arşiv")
+        t3 = tabs.add("📊  Sistem")
+        self.t2, self.t3, self.t4, self.t5 = t2, t3, t4, t5
 
-        left = ctk.CTkScrollableFrame(t1, width=310, fg_color="#22222C", corner_radius=14)
+        left = ctk.CTkScrollableFrame(t1, width=310, fg_color="#1B1C24", corner_radius=14)
         left.pack(side="left", fill="y", padx=(6, 10), pady=6)
-        right = ctk.CTkFrame(t1, fg_color="#22222C", corner_radius=14)
+        right = ctk.CTkFrame(t1, fg_color="#1B1C24", corner_radius=14)
         right.pack(side="left", fill="both", expand=True, pady=6, padx=(0, 6))
 
         def lab(t):
-            ctk.CTkLabel(left, text=t, font=("Segoe UI", 13, "bold"), text_color="#BDBDBD",
+            ctk.CTkLabel(left, text=t, font=(T.UI, 13, "bold"), text_color="#BDBDBD",
                          anchor="w").pack(fill="x", padx=16, pady=(12, 3))
 
         lab("Dinlenecek pencere")
@@ -520,14 +547,14 @@ class App(ctk.CTk):
         self.win_box = ctk.CTkComboBox(row, values=[], width=250, state="readonly")
         self.win_box.pack(side="left")
         ctk.CTkButton(row, text="↻", width=36, command=self.refresh_windows,
-                      fg_color="#33333F", hover_color="#44444F").pack(side="left", padx=6)
+                      fg_color="#2A2C38", hover_color="#363948").pack(side="left", padx=6)
         self.autov = ctk.BooleanVar(value=self.cfg.get("auto_window", True))
         ctk.CTkCheckBox(left, text="Otomatik algıla (tarayıcıyı ve açık YouTube sekmesini kendisi bulur)",
-                        variable=self.autov, font=("Segoe UI", 11), checkbox_width=18, checkbox_height=18,
+                        variable=self.autov, font=(T.UI, 11), checkbox_width=18, checkbox_height=18,
                         fg_color=ACCENT, command=self.on_auto).pack(anchor="w", padx=16, pady=(6, 0))
 
         self.btn = ctk.CTkButton(left, text="▶  Dinle ve Sesli Çevir   (F9)", height=48, corner_radius=12,
-                                 font=("Segoe UI", 16, "bold"), fg_color=ACCENT, hover_color="#C62828",
+                                 font=(T.UI, 16, "bold"), fg_color=ACCENT, hover_color="#CC3B40",
                                  command=self.toggle)
         self.btn.pack(fill="x", padx=16, pady=(12, 0))
 
@@ -537,13 +564,13 @@ class App(ctk.CTk):
         self.mode.set(self.cfg.get("mode", "Otomatik")); self.mode.pack(fill="x", padx=16)
         self.ytpv = ctk.BooleanVar(value=self.cfg.get("yt_priority", True))
         ctk.CTkCheckBox(left, text="Öncelik YouTube altyazısı (sekme değişince bekler, dinlemeye düşmez)",
-                        variable=self.ytpv, font=("Segoe UI", 11), checkbox_width=18, checkbox_height=18,
+                        variable=self.ytpv, font=(T.UI, 11), checkbox_width=18, checkbox_height=18,
                         fg_color=ACCENT, command=lambda: self.setc("yt_priority", self.ytpv.get())
                         ).pack(anchor="w", padx=16, pady=(6, 0))
         ctk.CTkLabel(left, text="Otomatik: YouTube'da altyazıyı eklentiden alır, ekran kartı\nhiç çalışmaz. Altyazı yoksa ya da başka sitedeysen\nkendiliğinden dinleyerek çeviriye geçer.",
-                     font=("Segoe UI", 11), text_color="#8A8A96", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 0))
+                     font=(T.UI, 11), text_color="#8B8FA3", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 0))
 
-        sec = ctk.CTkLabel(left, text="ORTAK AYARLAR", font=("Segoe UI", 11, "bold"), text_color=ACCENT, anchor="w")
+        sec = ctk.CTkLabel(left, text="ORTAK AYARLAR", font=(T.UI, 11, "bold"), text_color=ACCENT, anchor="w")
         sec.pack(fill="x", padx=16, pady=(18, 0))
         lab("Kaynak dil")
         self.src = ctk.CTkSegmentedButton(left, values=["Otomatik", "İngilizce", "İbranice"],
@@ -557,26 +584,41 @@ class App(ctk.CTk):
         vm0 = {"Hep erkek": "Erkek", "Hep kadın": "Kadın"}.get(self.cfg["voice_mode"], self.cfg["voice_mode"])
         self.vm.set(vm0); self.vm.pack(fill="x", padx=16)
         ctk.CTkLabel(left, text="Karakterlere göre: sadece dinleme modunda, ses tonundan\nkadın/erkek ayırır. YouTube modunda erkek sesi okur.",
-                     font=("Segoe UI", 11), text_color="#8A8A96", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 0))
+                     font=(T.UI, 11), text_color="#8B8FA3", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 0))
         self._rate_slider(left)
         self.duck_l = self._slider(left, "Çeviri okunurken video sesi", "duck", 0, 100, lambda v: f"%{int(v)}")
         self.vol_l = self._slider(left, "Dublaj ses seviyesi", "volume", 20, 150, lambda v: f"%{int(v)}")
-        self.subv = ctk.BooleanVar(value=self.cfg["subtitle"])
-        ctk.CTkSwitch(left, text="Ekranda Türkçe altyazı", variable=self.subv, progress_color=ACCENT,
-                      command=lambda: self.setc("subtitle", self.subv.get())).pack(anchor="w", padx=16, pady=(14, 4))
+        sec2 = ctk.CTkLabel(left, text="ALTYAZI", font=(T.UI, 11, "bold"), text_color=ACCENT, anchor="w")
+        sec2.pack(fill="x", padx=16, pady=(18, 0))
+        self.subv = ctk.BooleanVar(value=self.cfg.get("sub_visible", True))
+        ctk.CTkSwitch(left, text="Altyazıyı göster (kapalıyken küçük çubuk kalır)", variable=self.subv, progress_color=ACCENT,
+                      command=lambda: self.setc("sub_visible", self.subv.get())).pack(anchor="w", padx=16, pady=(8, 0))
+        self.listen("sub_visible", lambda v: self.subv.set(bool(v)))
         fr = ctk.CTkFrame(left, fg_color="transparent"); fr.pack(fill="x", padx=16, pady=(10, 0))
-        ctk.CTkLabel(fr, text="Altyazı boyutu", font=("Segoe UI", 13, "bold"), text_color="#BDBDBD").pack(side="left")
+        ctk.CTkLabel(fr, text="Altyazı boyutu", font=(T.UI, 13, "bold"), text_color="#BDBDBD").pack(side="left")
         sc_val = ctk.CTkLabel(fr, text=f"%{int(self.cfg.get('sub_scale', 1.0) * 100)}", text_color="#FF8A80")
         sc_val.pack(side="right")
         sc = ctk.CTkSlider(left, from_=0.6, to=1.8, number_of_steps=12, button_color=ACCENT, progress_color=ACCENT,
                            command=lambda v: self.setc("sub_scale", round(v, 2)))
         sc.set(self.cfg.get("sub_scale", 1.0)); sc.pack(fill="x", padx=16, pady=(4, 0))
         self.listen("sub_scale", lambda v: (sc_val.configure(text=f"%{int(v * 100)}"), sc.set(v)))
+        self._cfg_slider(left, "Arka plan saydamlığı", "sub_alpha", 0.4, 1.0, lambda v: f"%{int(round(v * 100))} görünür")
+        self.bgv = ctk.BooleanVar(value=self.cfg.get("sub_bg", True))
+        ctk.CTkSwitch(left, text="Arka plan kutusu (kapalı: sadece dış hatlı yazı)", variable=self.bgv, progress_color=ACCENT,
+                      command=lambda: self.setc("sub_bg", self.bgv.get())).pack(anchor="w", padx=16, pady=(8, 0))
+        self.listen("sub_bg", lambda v: self.bgv.set(bool(v)))
+        self._cfg_slider(left, "Yazı parlaklığı", "sub_bright", 0.4, 1.0, lambda v: f"%{int(round(v * 100))}")
+        self.colv = ctk.BooleanVar(value=self.cfg.get("sub_color", True))
+        ctk.CTkSwitch(left, text="Renkli kelime eşleşmesi (kapalı: hepsi beyaz)", variable=self.colv, progress_color=ACCENT,
+                      command=lambda: self.setc("sub_color", self.colv.get())).pack(anchor="w", padx=16, pady=(8, 0))
+        self.listen("sub_color", lambda v: self.colv.set(bool(v)))
         self.learnv = ctk.BooleanVar(value=self.cfg.get("learn_he", False))
         ctk.CTkSwitch(left, text="İbranice öğrenme altyazısı", variable=self.learnv, progress_color=ACCENT,
                       command=self.on_learn).pack(anchor="w", padx=16, pady=(6, 0))
-        ctk.CTkLabel(left, text="Türkçe cümlenin İbranicesi, kelimeler renkli iplerle\neşleşik. İbranice kelimenin üstüne gel: sesli okur.\nFare altyazının üstündeyken altyazı donar.",
-                     font=("Segoe UI", 11), text_color="#8A8A96", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 4))
+        ctk.CTkLabel(left, text="Her İbranice kelimenin altında Türkçe anlamı ve okunuşu,\naltta cümlenin Türkçesi. Kelimenin üstüne gel: sesli okur.\nFare altyazının üstündeyken altyazı donar.",
+                     font=(T.UI, 11), text_color="#8B8FA3", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 4))
+        ctk.CTkLabel(left, text="TÜRKÇE VİDEOLAR", font=(T.UI, 11, "bold"), text_color=ACCENT,
+                     anchor="w").pack(fill="x", padx=16, pady=(18, 0))
         self.trhev = ctk.BooleanVar(value=self.cfg.get("tr_to_he", True))
         self.trhevv = ctk.BooleanVar(value=self.cfg.get("tr_he_voice", True))
         ctk.CTkSwitch(left, text="Türkçe videoyu İbraniceye çevir", variable=self.trhev, progress_color=ACCENT,
@@ -585,18 +627,25 @@ class App(ctk.CTk):
                       progress_color=ACCENT, command=lambda: self.setc("tr_he_voice", self.trhevv.get())
                       ).pack(anchor="w", padx=16, pady=(4, 0))
         ctk.CTkLabel(left, text="Türkçe konuşmayı / altyazıyı İbraniceye çevirir.\nÖğrenme altyazısı açıksa renkli eşleşmeyle gösterir.",
-                     font=("Segoe UI", 11), text_color="#8A8A96", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 4))
+                     font=(T.UI, 11), text_color="#8B8FA3", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 4))
 
-        self.wclickv = ctk.BooleanVar(value=self.cfg.get("word_click", True))
-        self.whoverv = ctk.BooleanVar(value=self.cfg.get("word_hover", False))
-        ctk.CTkSwitch(left, text="Kelimeye tıklayınca İbranicesini göster", variable=self.wclickv, progress_color=ACCENT,
-                      command=lambda: self.setc("word_click", self.wclickv.get())).pack(anchor="w", padx=16, pady=(10, 0))
-        ctk.CTkSwitch(left, text="Fare üzerine gelince göster (tıklamadan)", variable=self.whoverv, progress_color=ACCENT,
-                      command=lambda: self.setc("word_hover", self.whoverv.get())).pack(anchor="w", padx=16, pady=(4, 0))
-        ctk.CTkLabel(left, text="Tarayıcıdaki herhangi bir yazı için geçerli.",
-                     font=("Segoe UI", 11), text_color="#8A8A96", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 4))
+        ctk.CTkLabel(left, text="TARAYICI VE ✂ EKRAN ALINTISI", font=(T.UI, 11, "bold"), text_color=ACCENT,
+                     anchor="w").pack(fill="x", padx=16, pady=(18, 0))
+        lab("Tarayıcıda kelime bilgisi")
+        wm = {"shift": "Shift tuşu", "click": "Tıklama", "hover": "Üzerine gelince", "off": "Kapalı"}
+        self.wmode = ctk.CTkSegmentedButton(left, values=list(wm.values()), selected_color=ACCENT,
+                                            command=lambda v: self.setc("word_mode", {b: a for a, b in wm.items()}[v]))
+        self.wmode.set(wm.get(self.cfg.get("word_mode", "shift"), "Shift tuşu")); self.wmode.pack(fill="x", padx=16)
+        self.altv = ctk.BooleanVar(value=self.cfg.get("alt_snip", True))
+        ctk.CTkSwitch(left, text="Alt + sürükle: seçilen alanı çevir", variable=self.altv, progress_color=ACCENT,
+                      command=lambda: self.setc("alt_snip", self.altv.get())).pack(anchor="w", padx=16, pady=(8, 0))
+        self.snvv = ctk.BooleanVar(value=self.cfg.get("snip_voice", True))
+        ctk.CTkSwitch(left, text="Ekran alıntısı çevirisini sesli oku", variable=self.snvv, progress_color=ACCENT,
+                      command=lambda: self.setc("snip_voice", self.snvv.get())).pack(anchor="w", padx=16, pady=(4, 0))
+        ctk.CTkLabel(left, text="Shift: farenin altındaki kelimenin İbranicesi + sesi.\nAlt basılı + fareyle alan çiz: o alan çevrilir\n(İng./İbr. → Türkçe, Türkçe → İbranice), sesli okunur,\nkesilen görüntü panoya kopyalanır. Her yerde: ✂ / F8.",
+                     font=(T.UI, 11), text_color="#8B8FA3", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 4))
 
-        ctk.CTkLabel(left, text="DİNLEME MODU AYARI (ekran kartı)", font=("Segoe UI", 11, "bold"), text_color=ACCENT,
+        ctk.CTkLabel(left, text="DİNLEME MODU AYARI (ekran kartı)", font=(T.UI, 11, "bold"), text_color=ACCENT,
                      anchor="w").pack(fill="x", padx=16, pady=(18, 0))
         lab("Tanıma modeli")
         self.mdl = ctk.CTkSegmentedButton(left, values=["Hızlı (turbo)", "En doğru"],
@@ -604,28 +653,42 @@ class App(ctk.CTk):
         self.mdl.set(self.cfg["model"]); self.mdl.pack(fill="x", padx=16)
 
         ctk.CTkLabel(left, text="Sadece YouTube dışında / altyazısız videoda kullanılır.\nİbranice için 'En doğru' daha iyi tanır.",
-                     font=("Segoe UI", 11), text_color="#8A8A96", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 12))
+                     font=(T.UI, 11), text_color="#8B8FA3", justify="left", anchor="w").pack(fill="x", padx=16, pady=(3, 12))
 
 
-        ctk.CTkLabel(right, text="Canlı çeviri", font=("Segoe UI", 15, "bold"), anchor="w").pack(fill="x", padx=16, pady=(12, 4))
-        self.txt = ctk.CTkTextbox(right, font=("Segoe UI", 15), fg_color="#17171E", wrap="word", corner_radius=10)
-        self.txt.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        lh = ctk.CTkFrame(right, fg_color="transparent"); lh.pack(fill="x", padx=16, pady=(12, 4))
+        ctk.CTkLabel(lh, text="Canlı çeviri", font=T.f(15, "bold"), anchor="w").pack(side="left")
+        ctk.CTkButton(lh, text="Temizle", width=70, height=24, corner_radius=8, fg_color="#2A2C38", hover_color="#363948",
+                      font=T.f(11), command=self.clear_log).pack(side="right")
+        self.txt = ctk.CTkTextbox(right, font=T.f(15), fg_color="#121319", wrap="word", corner_radius=12)
+        self.txt.pack(fill="both", expand=True, padx=12, pady=(0, 10))
         tb = self.txt._textbox
-        tb.tag_config("orig", foreground="#8A8A96")
-        tb.tag_config("tr", foreground="#FFFFFF")
-        tb.tag_config("who", foreground="#FF8A80")
-        tb.tag_config("sys", foreground="#FFB74D")
+        tb.configure(padx=12, pady=8, spacing1=2, spacing3=2)
+        tb.tag_config("orig", foreground="#8B8FA3", font=T.f(13), spacing1=6)
+        tb.tag_config("tr", foreground="#F3F4F7", font=T.f(16, "bold"), spacing3=8)
+        tb.tag_config("who", foreground="#FF9E9E", font=T.f(10, "bold"), spacing1=8)
+        tb.tag_config("sys", foreground="#FFD27A", font=T.f(12), spacing1=4, spacing3=4)
+        # ekran alıntısı kartı: ayrı renkli kutu
+        tb.tag_config("ocr_hd", foreground="#9FD0FF", background="#18202E", font=T.f(11, "bold"),
+                      lmargin1=14, lmargin2=14, spacing1=10, rmargin=14)
+        tb.tag_config("ocr_tr", foreground="#FFFFFF", background="#18202E", font=T.f(18, "bold"),
+                      lmargin1=14, lmargin2=14, spacing1=4, spacing3=2, rmargin=14)
+        tb.tag_config("ocr_rtl", justify="right")
+        tb.tag_config("ocr_rm", foreground="#9AA0BC", background="#18202E", font=T.f(12, "italic"),
+                      lmargin1=14, lmargin2=14, rmargin=14)
+        tb.tag_config("ocr_src", foreground="#7D84A3", background="#18202E", font=T.f(12),
+                      lmargin1=14, lmargin2=14, spacing1=6, spacing3=10, rmargin=14)
         self.txt.configure(state="disabled")
 
-        self.engl = ctk.CTkLabel(self, text="Kaynak: —", anchor="w", font=("Segoe UI", 12, "bold"), text_color="#90CAF9")
+        self.engl = ctk.CTkLabel(self, text="Kaynak: —", anchor="w", font=(T.UI, 12, "bold"), text_color="#90CAF9")
         self.engl.pack(fill="x", padx=20, pady=(0, 2))
         extrow = ctk.CTkFrame(self, fg_color="transparent"); extrow.pack(fill="x", padx=20, pady=(0, 2))
-        self.ext = ctk.CTkLabel(extrow, text="Tarayıcı eklentisi bekleniyor…", anchor="w", font=("Segoe UI", 12, "bold"),
+        self.ext = ctk.CTkLabel(extrow, text="Tarayıcı eklentisi bekleniyor…", anchor="w", font=(T.UI, 12, "bold"),
                                 text_color="#FFB74D")
         self.ext.pack(side="left")
-        ctk.CTkButton(extrow, text="Tarayıcı eklentisini kur", width=150, height=26, fg_color="#33333F",
-                      hover_color="#44444F", command=self.install_ext).pack(side="right")
-        self.stat = ctk.CTkLabel(self, text="Hazır — F9 ile başlat", anchor="w", font=("Segoe UI", 12), text_color="#9E9E9E")
+        ctk.CTkButton(extrow, text="Tarayıcı eklentisini kur", width=150, height=26, fg_color="#2A2C38",
+                      hover_color="#363948", command=self.install_ext).pack(side="right")
+        self.stat = ctk.CTkLabel(self, text="Hazır — F9 ile başlat", anchor="w", font=(T.UI, 12), text_color="#9A9DB0")
         self.stat.pack(fill="x", padx=22, pady=(0, 10))
 
         self.engine = Engine(self)
@@ -633,6 +696,12 @@ class App(ctk.CTk):
         self.learner = Learner()
         from study import StudyTab
         self.study = StudyTab(self.t2, self)
+        from sistem import SystemTab
+        self.system = SystemTab(self.t3, self)
+        from arsiv import ArchiveTab
+        self.archive = ArchiveTab(self.t4, self)
+        from sefaria import SefariaTab
+        self.sefaria = SefariaTab(self.t5, self)
         self.yt = ytmode.YTDubber(self, self.engine)
         self.refresh_windows()
         if self.cfg.get("auto_window", True):
@@ -644,18 +713,20 @@ class App(ctk.CTk):
 
     def _hotkey_loop(self):
         """F9: hangi pencere önde olursa olsun dublajı aç/kapat."""
-        if not user32.RegisterHotKey(None, 1, 0x4000, 0x78):  # MOD_NOREPEAT, VK_F9
+        ok9 = user32.RegisterHotKey(None, 1, 0x4000, 0x78)    # MOD_NOREPEAT, VK_F9: dublaj aç/kapat
+        ok8 = user32.RegisterHotKey(None, 2, 0x4000, 0x77)    # VK_F8: ekran alıntısından çevir
+        if not (ok9 or ok8):
             return
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
             if msg.message == 0x0312:
-                self.post(self.toggle)
+                self.post(self.toggle if msg.wParam == 1 else self.snip)
 
     def _rate_slider(self, parent):
         """Çeviri sesi hızı: kaydırınca hemen değişmez, 'Uygula'ya basınca güvenle uygulanır."""
         fmt = lambda v: f"{1 + int(round(v)) / 100:.2f}x"
         fr = ctk.CTkFrame(parent, fg_color="transparent"); fr.pack(fill="x", padx=16, pady=(12, 0))
-        ctk.CTkLabel(fr, text="Çeviri sesi hızı", font=("Segoe UI", 13, "bold"), text_color="#BDBDBD").pack(side="left")
+        ctk.CTkLabel(fr, text="Çeviri sesi hızı", font=(T.UI, 13, "bold"), text_color="#BDBDBD").pack(side="left")
         val = ctk.CTkLabel(fr, text=fmt(self.cfg["rate"]), text_color="#FF8A80"); val.pack(side="right")
         row = ctk.CTkFrame(parent, fg_color="transparent"); row.pack(fill="x", padx=16, pady=(4, 0))
         apply = ctk.CTkButton(row, text="Uygula", width=70, height=24, fg_color="#2E7D32", hover_color="#388E3C")
@@ -682,9 +753,20 @@ class App(ctk.CTk):
             self.log_sys(f"Çeviri sesi hızı {fmt(self.cfg['rate'])} olarak uygulandı.")
         apply.configure(command=do_apply)
 
+    def _cfg_slider(self, parent, title, key, a, b, fmt):
+        """Ondalık ayar kaydırıcısı; altyazı aracından değişirse bu da güncellenir (tek ayar, iki yer)."""
+        fr = ctk.CTkFrame(parent, fg_color="transparent"); fr.pack(fill="x", padx=16, pady=(12, 0))
+        ctk.CTkLabel(fr, text=title, font=(T.UI, 13, "bold"), text_color="#BDBDBD").pack(side="left")
+        val = ctk.CTkLabel(fr, text=fmt(self.cfg.get(key, b)), text_color="#FF8A80"); val.pack(side="right")
+        s = ctk.CTkSlider(parent, from_=a, to=b, number_of_steps=12, button_color=ACCENT, progress_color=ACCENT,
+                          command=lambda v: (val.configure(text=fmt(v)), self.setc(key, round(v, 2))))
+        s.set(self.cfg.get(key, b)); s.pack(fill="x", padx=16, pady=(4, 0))
+        self.listen(key, lambda v: (val.configure(text=fmt(v)), s.set(v)))
+        return s
+
     def _slider(self, parent, title, key, a, b, fmt):
         fr = ctk.CTkFrame(parent, fg_color="transparent"); fr.pack(fill="x", padx=16, pady=(12, 0))
-        ctk.CTkLabel(fr, text=title, font=("Segoe UI", 13, "bold"), text_color="#BDBDBD").pack(side="left")
+        ctk.CTkLabel(fr, text=title, font=(T.UI, 13, "bold"), text_color="#BDBDBD").pack(side="left")
         val = ctk.CTkLabel(fr, text=fmt(self.cfg[key]), text_color="#FF8A80"); val.pack(side="right")
         s = ctk.CTkSlider(parent, from_=a, to=b, button_color=ACCENT, progress_color=ACCENT,
                           command=lambda v: (val.configure(text=fmt(v)), self.setc(key, int(v))))
@@ -793,8 +875,7 @@ class App(ctk.CTk):
             name, pid = self.cfg.get("window_exe", "brave.exe"), None
         if self.engine.start(pid, name):
             self.btn.configure(text="■  Durdur   (F9)", fg_color="#424250")
-            if self.cfg["subtitle"]:
-                self.sub = Subtitle(self)
+            self.sub = Subtitle(self)
             if self.cfg.get("mode", "Otomatik") == "Otomatik":
                 self.yt.start_session()
 
@@ -813,7 +894,7 @@ class App(ctk.CTk):
             pass
         win = ctk.CTkToplevel(self); win.title("Tarayıcı eklentisi kurulumu"); win.geometry("560x330")
         win.attributes("-topmost", True)
-        ctk.CTkLabel(win, justify="left", anchor="w", font=("Segoe UI", 14), text=(
+        ctk.CTkLabel(win, justify="left", anchor="w", font=(T.UI, 14), text=(
             "Bir kerelik kurulum (1 dakika):\n\n"
             "1) Tarayıcının (Brave / Chrome / Opera / Edge) adres çubuğuna tıkla,\n"
             "    Ctrl+V yapıp Enter'a bas (eklenti sayfası adresi panoya kopyalandı).\n"
@@ -855,9 +936,30 @@ class App(ctk.CTk):
         self.post(lambda: self.ext.configure(text=t, text_color="#81C784" if ok else "#FFB74D"))
     def set_latency(self, s): self.post(lambda: self.lat.configure(text=f"Gecikme: {s:.1f} sn"))
     def log_sys(self, t): self.post(lambda: self._append([(t + "\n\n", "sys")]))
+    def snip(self):
+        import ekran
+        ekran.start_snip(self)
+
+    def clear_log(self):
+        self.txt.configure(state="normal")
+        self.txt._textbox.delete("1.0", "end")
+        self.txt.configure(state="disabled")
+
+    def log_ocr(self, r):
+        """Ekran alıntısı çevirisi: log'da ayrı, okunaklı bir kart olarak."""
+        L = {"en": "İngilizce", "iw": "İbranice", "he": "İbranice", "tr": "Türkçe"}
+        hd = f"✂  {'TARAYICI' if r.get('origin') not in ('ekran',) else 'EKRAN'} ALINTISI   ·   " \
+             f"{L.get(r['src'], r['src'])} → {L.get(r['dst'], r['dst'])}   ·   {r.get('ms', 0)} ms" + \
+             ("   ·   görüntü panoda (Ctrl+V)" if r.get("clip") else "")
+        parts = [("\n", "sys"), (hd + "\n", "ocr_hd"), (r["tr"] + "\n", ("ocr_tr", "ocr_rtl") if r["dst"] == "iw" else "ocr_tr")]
+        if r.get("rm"):
+            parts.append((r["rm"] + "\n", "ocr_rm"))
+        parts.append((r["text"] + "\n", "ocr_src"))
+        self._append(parts)
+
     def log_pair(self, o, tr, who, t, sub=None):
         def f():
-            self._append([(f"[{who}]  ", "who"), (o + "\n", "orig"), (tr + "\n\n", "tr")])
+            self._append([(f"{who.upper()}\n", "who"), (o + "\n", "orig"), (tr + "\n", "tr")])
             if self.sub:
                 self.sub.show(sub or tr)
         self.post(f)
@@ -883,7 +985,7 @@ def single_instance():
     """Program zaten açıksa ikinciyi açma: açık olanı öne getir."""
     h = ctypes.windll.kernel32.CreateMutexW(None, False, "TurkceDublaj_TekKopya")
     if ctypes.windll.kernel32.GetLastError() == 183:      # ERROR_ALREADY_EXISTS
-        hwnd = user32.FindWindowW(None, "Türkçe Dublaj")
+        hwnd = user32.FindWindowW(None, APP_NAME)
         if hwnd:
             user32.ShowWindow(hwnd, 9); user32.SetForegroundWindow(hwnd)
         sys.exit(0)

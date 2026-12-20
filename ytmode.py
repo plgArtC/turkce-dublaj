@@ -11,7 +11,7 @@ from dil import NATIVE, LEARN, LEARN_SCRIPT, NATIVE_VOICE_MALE, NATIVE_VOICE_FEM
 import requests
 
 PORT = 47321
-import os, traceback
+import os, traceback, io, base64
 LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hata_log.txt")
 
 def log(msg):
@@ -188,7 +188,18 @@ class _H(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "content-type")
         self.end_headers(); self.wfile.write(body)
     def do_OPTIONS(self): self._ok(b"")
-    def do_GET(self): self._ok(b"turkce-dublaj")
+    def do_GET(self):
+        if self.path.startswith("/speaking"):
+            import ekran
+            m = re.search(r"g=(\d+)", self.path)
+            self._ok(json.dumps({"done": ekran.speech_done(int(m.group(1)) if m else None)}).encode())
+            return
+        if self.path.startswith("/cfg"):
+            c = self.owner.app.cfg
+            self._ok(json.dumps({"word_mode": c.get("word_mode", "shift"), "alt_snip": c.get("alt_snip", True),
+                                 "ver": "3.1"}).encode())
+            return
+        self._ok(b"turkce-dublaj")
     def do_POST(self):
         reply = b"ok"
         try:
@@ -198,6 +209,31 @@ class _H(BaseHTTPRequestHandler):
                 log(f"SUBS gelen: vid={data.get('vid')} spoken={data.get('spoken')} none={data.get('none')} "
                     f"len={len(data.get('body') or '')} url={str(data.get('url'))[:90]}")
                 self.owner.on_subs(data)
+            elif self.path.startswith("/ocr"):
+                import ekran
+                try:
+                    from PIL import Image
+                    im = Image.open(io.BytesIO(base64.b64decode(data.get("png") or ""))) if data.get("png") else None
+                except ImportError:
+                    im = None
+                if im is None and not (data.get("text") or "").strip():
+                    res = {"error": "Pillow eksik: OCR_KUR.bat dosyasını çalıştır"}
+                else:
+                    res = ekran.process(self.owner.app, im, data.get("text") or "", origin=data.get("page") or "tarayıcı")
+                reply = json.dumps(res, ensure_ascii=False).encode("utf-8")
+            elif self.path.startswith("/text_tr"):
+                import ekran
+                res = ekran.process(self.owner.app, None, data.get("text") or "", origin=data.get("page") or "tarayıcı")
+                reply = json.dumps(res, ensure_ascii=False).encode("utf-8")
+            elif self.path.startswith("/pin"):
+                import arsiv
+                ok = bool(data.get("id")) and arsiv.pin(data["id"])
+                if ok:
+                    self.owner.app.post(lambda: getattr(self.owner.app, "archive", None) and self.owner.app.archive.refresh())
+                reply = json.dumps({"ok": ok}).encode()
+            elif self.path.startswith("/say"):
+                if data.get("text"):
+                    self.owner.app.learner.say(data["text"])
             elif self.path.startswith("/word_add"):
                 reply = json.dumps(self.owner.on_word_add(data), ensure_ascii=False).encode("utf-8")
             elif self.path.startswith("/word"):
@@ -381,15 +417,18 @@ class YTDubber:
         text = (d.get("text") or "").strip()[:80]
         if not text:
             return {}
-        if d.get("hover") and not self.app.cfg.get("word_hover", False):
-            return {"off": True}
-        if not d.get("hover") and not d.get("force") and not self.app.cfg.get("word_click", True):
-            return {"off": True}
+        mode = self.app.cfg.get("word_mode", "shift")
+        pre = bool(d.get("pre"))              # önden hazırlık: göstermeden çevir + sesi hazırla (Shift'e basınca anında)
+        if not d.get("force"):
+            trig = d.get("trig") or ("hover" if d.get("hover") else "click")   # eski eklenti sürümü trig yollamaz
+            if mode == "off" or (pre and mode != "shift") or (not pre and trig != mode):
+                return {"off": True}
         if not hasattr(self, "_wcache"):
-            self._wcache = {}
+            from learn import BoundedDict
+            self._wcache = BoundedDict(2000)
         if text in self._wcache:
             out = self._wcache[text]
-            if d.get("say") and out.get("he"):
+            if d.get("say") and out.get("he") and not pre:
                 self.app.learner.say(out["he"])
             return out
         L = self.app.learner
@@ -398,8 +437,13 @@ class YTDubber:
                 tr, _, rm = L._gtx(text, LEARN, NATIVE, rm=True)
                 out = {"he": text, "rm": rm, "tr": tr, "src": text}
             else:
-                he, rm, _ = L._gtx(text, "auto", LEARN, rm=True)
-                tr = L._gtx(text, "auto", NATIVE)[0]
+                # İbranice + Türkçe aynı anda (iki istek paralel -> yarı süre)
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(2) as ex:
+                    f1 = ex.submit(L._gtx, text, "auto", LEARN, True)
+                    f2 = ex.submit(L._gtx, text, "auto", NATIVE)
+                    he, rm, _ = f1.result()
+                    tr = f2.result()[0]
                 out = {"he": he, "rm": rm, "tr": tr, "src": text}
             try:
                 from sozluk import LEX
@@ -413,7 +457,9 @@ class YTDubber:
             return {"error": str(e)}            # hatayı önbelleğe alma, sonra tekrar denensin
         self._wcache[text] = out
         if out.get("he"):
-            if d.get("say"):
+            if pre:
+                L.prefetch_audio([out["he"]])
+            elif d.get("say"):
                 L.say(out["he"])
         return out
 
@@ -482,15 +528,15 @@ class YTDubber:
         if st["fb"]:
             return
         el = time.time() - st["t0"]
-        if el > 4 and st["round"] == 0:
+        if el > 2 and st["round"] == 0:
             st["round"] = 1
             threading.Thread(target=self._fallback, args=(v, self.gen), daemon=True).start()
-        elif el > 9 and st["round"] == 1:
+        elif el > 6 and st["round"] == 1:
             st["round"] = 2
             self.last_need = 0                                   # eklentiden bir kez daha iste
             self.app.status("YouTube altyazısı tekrar isteniyor…")
             threading.Thread(target=self._fallback, args=(v, self.gen), daemon=True).start()
-        elif el > 15 and st["round"] == 2:
+        elif el > 11 and st["round"] == 2:
             log(f"PLAN: {v} için altyazı gelmedi -> anlık çeviri")
             st["fb"] = True
             self.label = "YouTube altyazısı alınamadı → anlık çeviri"
@@ -529,6 +575,8 @@ class YTDubber:
         is_tr = lang.split("-")[0] == "tr" and "tlang=" not in url and (
             spoken == "tr" or (spoken == "" and looks_turkish(title)))
         self.raw[vid] = (snips, f"{lang} ({'otomatik' if asr else 'elle yazılmış'}) altyazı", is_tr)
+        while len(self.raw) > 12:                 # bellek: sadece son videoların altyazısı kalsın
+            self.raw.pop(next(iter(self.raw)))
         if vid == self.vid and self.groups is None:
             self._use_raw(vid)
 
@@ -723,13 +771,26 @@ class YTDubber:
                     voice = [LEARN_VOICE_MALE, LEARN_VOICE_FEMALE][g["spk"] % 2]
             base = float(self.app.cfg.get("rate", 15)) + (vrate - 1.0) * 100
             slot = (self._next_start(i) - g["start"]) / vrate - 0.08
-            a = await one(g["tr"], base, voice, pitch)
+            # AKILLI HIZ: önceki cümlelerden öğrenilen konuşma hızıyla tahmin et; sığmayacaksa baştan hızlı üret (tek seferde)
+            lk = g.get("lang", "tr")
+            if not hasattr(self, "_cps"):
+                self._cps = {}
+            cps = self._cps.get(lk)
+            n = len(g["tr"])
+            r0 = base
+            if cps and slot > 0.4 and n > 8:
+                if n / (cps * (1 + base / 100)) > slot * 1.03:
+                    r0 = min(n / (cps * slot) * 100 - 100 + 4, 90)
+            a = await one(g["tr"], r0, voice, pitch)
             dur = len(a) / TTS_SR
+            if dur > 0.4 and n > 8:
+                c = n / (dur * (1 + r0 / 100))
+                self._cps[lk] = c if not cps else cps * 0.8 + c * 0.2
             t_now = self.video_time()[0] or 0
-            if slot > 0.4 and dur > slot * 1.05 and g["start"] - t_now > 3:   # zaman varsa: sığmıyorsa hızlandırıp yeniden üret
-                need = (1 + base / 100) * dur / slot
+            if slot > 0.4 and dur > slot * 1.05 and g["start"] - t_now > 3:   # zaman varsa: yine sığmıyorsa hızlandırıp yeniden üret
+                need = (1 + r0 / 100) * dur / slot
                 newr = min(need * 100 - 100, 90)
-                if newr > base + 3:
+                if newr > r0 + 3:
                     a = await one(g["tr"], newr, voice, pitch)
             if gen == self.gen:
                 self.audio[i] = a
@@ -832,6 +893,9 @@ class YTDubber:
                 while self.idx < len(g) and (g[self.idx]["end"] < t - 0.2 or
                                              (g[self.idx]["start"] < t - 2.5 and self.idx not in self.audio)):
                     self.idx += 1
+                if len(self.audio) > 60:        # bellek: geride kalan sesleri at
+                    for k in [k for k in list(self.audio) if k < self.idx - 1]:
+                        self.audio.pop(k, None)
                 if self.idx >= len(g) or busy:
                     continue
                 cur = g[self.idx]
