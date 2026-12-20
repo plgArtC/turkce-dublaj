@@ -73,7 +73,7 @@ class CardStudy:
         self.stat = ctk.CTkLabel(self.frame, text="", font=(T.UI, 12), text_color="#9AA3B5")
         self.stat.pack(fill="x", padx=16)
 
-        self.cv = tk.Canvas(self.frame, bg=BG, highlightthickness=0, bd=0)
+        self.cv = T.Canvas(self.frame, bg=BG, highlightthickness=0, bd=0)
         self.cv.pack(fill="both", expand=True, padx=6, pady=(2, 8))
         self.cv.bind("<Configure>", lambda e: self.render())
 

@@ -60,8 +60,14 @@ class Learner:
         self.cache = BoundedDict(600)
         self.jobs = queue.Queue()
         self.tts_cache = BoundedDict(150)
-        self.say_q = queue.Queue()
         self.say_token = 0
+        import ses
+        self.player = ses.Player(SR)           # dublajdan ayrı, hep açık ses kanalı
+        self._aloop = asyncio.new_event_loop()
+        self._pre_sem = asyncio.Semaphore(2)
+        self._inflight = {}
+        self._pre_gen = 0
+        self._edge_fail, self._edge_off = 0, 0.0
         self.pre_q = queue.Queue()
         threading.Thread(target=self._worker, daemon=True).start()
         threading.Thread(target=self._pre_worker, daemon=True).start()
@@ -369,59 +375,136 @@ class Learner:
         return ""
 
     # ---- İbranice okuma (dublajı kesmeyen ayrı ses kanalı)
-    def prefetch_audio(self, words):
-        """Ekrandaki kelimelerin sesini önceden hazırla -> fare üstüne gelince anında çalar."""
-        for w in words:
-            if w and (w, HE_VOICE) not in self.tts_cache:
-                self.say_q.put((w, None, HE_VOICE, "-10%"))
+    # v3.5: ses üretimi ayrı bir asyncio döngüsünde, aynı anda birkaç tane. "dinle"ye basınca önceden
+    # hazırlanan kelime sesleri sırada beklemez; cümle sesi kart açılınca önceden hazırlanır -> anında çalar.
+    # Çalma: hep açık tek ses kanalı (her seferinde ses aygıtı yeniden açılmaz). Edge sesi gelmezse 6 sn'de
+    # vazgeçip Google / Windows sesine geçer -> hiçbir zaman takılı kalmaz.
+    def prefetch_audio(self, words, first=None):
+        """Ekrandaki cümlenin ve kelimelerin sesini önceden hazırla. first: önce hazırlanacak (cümlenin tamamı)."""
+        self._pre_gen += 1
+        g = self._pre_gen
+        seen = set()
+        for w in ([first] if first else []) + list(words):
+            if w and w not in seen:
+                seen.add(w)
+                self._submit(self._fetch(w, HE_VOICE, "-10%", pre=g))
 
-    def say(self, text, voice=None, rate="-10%"):
-        """Sesli oku (varsayılan: İbranice ses). Yeni bir 'say' eskisini keser."""
+    def say(self, text, voice=None, rate="-10%", on_start=None, on_end=None):
+        """Sesli oku (varsayılan: İbranice ses). Yeni bir 'say' eskisini keser.
+        on_start(saniye) / on_end(): ses başlayınca / üretilemeyince (arka plan iş parçacığından çağrılır)."""
         self.say_token += 1
-        self.say_q.put((text, self.say_token, voice or HE_VOICE, rate))
+        if text:
+            self._submit(self._play(text, self.say_token, voice or HE_VOICE, rate, on_start, on_end))
+
+    def say_stop(self):
+        self.say_token += 1
+        try:
+            self.player.stop()
+        except Exception:
+            pass
+
+    def say_left(self):
+        """Çalan sesin kalan süresi (sn)."""
+        try:
+            return self.player.remaining()
+        except Exception:
+            return 0.0
+
+    def _submit(self, coro):
+        try:
+            asyncio.run_coroutine_threadsafe(coro, self._aloop)
+        except Exception:
+            coro.close()
 
     def _say_loop(self):
-        import edge_tts, miniaudio, sounddevice as sd
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        async def synth(text, voice=HE_VOICE, rate="-10%"):
+        asyncio.set_event_loop(self._aloop)
+        try:
+            import edge_tts, miniaudio          # noqa: F401  (ilk tıklamada yükleme beklemesin)
+        except Exception as e:
+            _log(f"SES modülleri yüklenemedi: {e!r}")
+        self._aloop.run_forever()
+
+    async def _synth(self, text, voice, rate):
+        loop = asyncio.get_running_loop()
+        def decode(b):
+            import miniaudio
+            pcm = miniaudio.decode(b, output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=SR)
+            return np.frombuffer(pcm.samples, np.int16).astype(np.float32) / 32768.0
+        async def edge():
+            import edge_tts
             com = edge_tts.Communicate(text, voice, rate=rate)
             b = bytearray()
             async for ch in com.stream():
                 if ch["type"] == "audio":
                     b.extend(ch["data"])
-            pcm = miniaudio.decode(bytes(b), output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=SR)
-            return np.frombuffer(pcm.samples, np.int16).astype(np.float32) / 32768.0
-        stream = None
-        while True:
-            text, tok, voice, rate = self.say_q.get()
-            ck = (text, voice)
-            if tok is None:                       # sadece önceden hazırlama
-                if ck not in self.tts_cache and all(q[1] is None for q in list(self.say_q.queue)):
-                    try:
-                        self.tts_cache[ck] = loop.run_until_complete(synth(text, voice, rate))
-                    except Exception:
-                        pass
-                continue
-            if tok != self.say_token:
-                continue
+            return bytes(b)
+        if time.time() > self._edge_off:
+            for k in range(2):
+                try:
+                    b = await asyncio.wait_for(edge(), 6 + 3 * k)
+                    if b:
+                        self._edge_fail = 0
+                        return await loop.run_in_executor(None, decode, b)
+                except Exception as e:
+                    _log(f"ÖĞRENME ses (Edge) {k + 1}. deneme olmadı: {e!r}")
+            self._edge_fail += 1
+            if self._edge_fail >= 2:              # Edge üst üste gelmiyor: 1 dk yedek sesle devam
+                self._edge_off = time.time() + 60
+                self._edge_fail = 0
+        import ses
+        a, who = await loop.run_in_executor(None, ses.fallback_tts, text, (voice or "he")[:2])
+        if a is not None:
+            _log(f"ÖĞRENME ses: yedek ({who}) kullanıldı")
+        return a
+
+    async def _fetch(self, text, voice, rate, pre=None):
+        ck = (text, voice)
+        if pre is not None:                       # önceden hazırlama: en fazla 2 tane aynı anda, eski kart iptal
+            if ck in self.tts_cache or ck in self._inflight:
+                return None
+            async with self._pre_sem:
+                if pre != self._pre_gen:
+                    return None
+                return await self._fetch(text, voice, rate)
+        a = self.tts_cache.get(ck)
+        if a is not None:
+            return a
+        t = self._inflight.get(ck)
+        if t is None:
+            t = asyncio.ensure_future(self._synth(text, voice, rate))
+            self._inflight[ck] = t
+            def done(f, ck=ck, n=len(text)):
+                self._inflight.pop(ck, None)
+                try:
+                    r = f.result()
+                    if r is not None and len(r) and n < 400:
+                        self.tts_cache[ck] = r
+                except BaseException:
+                    pass
+            t.add_done_callback(done)
+        try:
+            return await asyncio.shield(t)
+        except Exception:
+            return None
+
+    async def _play(self, text, tok, voice, rate, on_start, on_end):
+        a = await self._fetch(text, voice, rate)
+        if tok != self.say_token:
+            return
+        ok = False
+        if a is not None and len(a):
             try:
-                a = self.tts_cache.get(ck)
-                if a is None:
-                    a = loop.run_until_complete(synth(text, voice, rate))
-                    if len(text) < 200:
-                        self.tts_cache[ck] = a
-                if tok != self.say_token:
-                    continue
-                if stream is None:
-                    stream = sd.OutputStream(samplerate=SR, channels=1, dtype="float32")
-                    stream.start()
-                for k in range(0, len(a), 2400):          # küçük parçalar: fare başka kelimeye geçince kesilir
-                    if tok != self.say_token:
-                        break
-                    stream.write(a[k:k + 2400].reshape(-1, 1))
-            except Exception:
-                pass
+                self.player.play(a)
+                ok = True
+            except Exception as e:
+                _log(f"ÖĞRENME ses çalınamadı: {e!r}")
+        try:
+            if ok and on_start:
+                on_start(len(a) / SR)
+            elif not ok and on_end:
+                on_end()
+        except Exception:
+            pass
 
 # ------------------------------------------------------------------ altyazı penceresi (v3.1)
 import tkinter.font as tkfont
@@ -504,7 +587,7 @@ class Subtitle(tk.Toplevel):
         self._fonts = {}
         self._tok = 0
         self._press_info = None
-        self.cv = tk.Canvas(self, bg=KEY, highlightthickness=0, bd=0)
+        self.cv = __import__("tema").Canvas(self, bg=KEY, highlightthickness=0, bd=0)
         self.cv.pack(fill="both", expand=True)
         self.cv.bind("<ButtonPress-1>", self._press)
         self.cv.bind("<B1-Motion>", self._drag)
@@ -518,6 +601,34 @@ class Subtitle(tk.Toplevel):
         self.render(animate=False)
         self._fade_window(self.alpha)
         self.after(5200, lambda: self.winfo_exists() and not self.hover and self.render(animate=False))
+        self.after(1500, self._keep_on_top)
+
+    def reassert(self):
+        """Başka bir pencere (alıntı kartı vb.) kapanınca altyazı arkada kalmasın / kaybolmasın."""
+        if not self.winfo_exists():
+            return
+        try:
+            if self.state() != "normal":
+                self.deiconify()
+            self.attributes("-topmost", True)
+            self.lift()
+            self.attributes("-alpha", self.alpha)
+        except tk.TclError:
+            pass
+
+    def _keep_on_top(self):
+        """Windows bazen her zaman üstte duran pencereyi arkaya atar: 1.5 sn'de bir sessizce öne al
+        (ekran alıntısı seçilirken ya da kart açıkken dokunma)."""
+        if not self.winfo_exists():
+            return
+        try:
+            import ekran
+            busy = ekran.Snipper.active is not None or ekran.ResultCard.current is not None
+        except Exception:
+            busy = False
+        if not busy and not self._press_info:
+            self.reassert()
+        self.after(1500, self._keep_on_top)
 
     # ------------------------------------------------ ayarlar (tek kaynak: app.cfg)
     @property

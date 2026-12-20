@@ -353,6 +353,16 @@ def _speaker():
                 pass
             stream = None
 
+def _restore_sub(app):
+    """Alıntı penceresi / kartı kapanınca altyazı aracını geri öne getir."""
+    try:
+        sub = getattr(app, "sub", None)
+        if sub is not None:
+            app.after(40, sub.reassert)
+            app.after(400, sub.reassert)
+    except Exception:
+        pass
+
 # ------------------------------------------------------------------ masaüstü alıntı penceresi
 class Snipper(tk.Toplevel):
     """Tüm ekranın görüntüsünü alır, karartıp gösterir; fareyle seçilen alanı keser."""
@@ -426,6 +436,7 @@ class Snipper(tk.Toplevel):
             self.destroy()
         except Exception:
             pass
+        _restore_sub(self.app)
 
 def start_snip(app):
     if Snipper.active is not None:
@@ -471,7 +482,7 @@ class ResultCard(tk.Toplevel):
             pass
         self.attributes("-alpha", 0.97)
         self.d = max(1.0, self.winfo_fpixels("1i") / 96.0)
-        self.cv = tk.Canvas(self, bg=self.KEY, highlightthickness=0, bd=0)
+        self.cv = __import__("tema").Canvas(self, bg=self.KEY, highlightthickness=0, bd=0)
         self.cv.pack(fill="both", expand=True)
         self.bind("<Escape>", lambda e: self.destroy())
         # herhangi bir yerinden tutup taşınır (✕ ve kopyala düğmeleri hariç)
@@ -590,10 +601,12 @@ class ResultCard(tk.Toplevel):
     def destroy(self):
         if ResultCard.current is self:
             ResultCard.current = None
+        app = self.app
         try:
             super().destroy()
         except Exception:
             pass
+        _restore_sub(app)
 
     def _dp(self, e):
         cur = self.cv.find_withtag("current")

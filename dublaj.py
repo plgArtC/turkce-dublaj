@@ -510,12 +510,14 @@ class App(ctk.CTk):
         self.sub = None
         self._uiq = queue.Queue()
         self._listeners = {}
+        self._beat = time.time()
         self.after(30, self._pump)
+        threading.Thread(target=self._freeze_watch, daemon=True).start()
 
         head = ctk.CTkFrame(self, fg_color="transparent")
         head.pack(fill="x", padx=20, pady=(16, 4))
         ctk.CTkLabel(head, text="🎙  " + APP_NAME, font=T.f(24, "bold")).pack(side="left")
-        ctk.CTkLabel(head, text="v3.3", font=T.f(12, "bold"), text_color=ACCENT).pack(side="left", padx=(8, 0), pady=(8, 0))
+        ctk.CTkLabel(head, text="v3.5", font=T.f(12, "bold"), text_color=ACCENT).pack(side="left", padx=(8, 0), pady=(8, 0))
         ctk.CTkButton(head, text="✂  Ekrandan çevir  (F8)", height=34, corner_radius=10, font=T.f(13, "bold"),
                       fg_color="#22304A", hover_color="#2C3E5E", text_color="#9FD0FF",
                       command=self.snip).pack(side="right")
@@ -928,7 +930,30 @@ class App(ctk.CTk):
                     pass
         except queue.Empty:
             pass
+        self._beat = time.time()
         self.after(30, self._pump)
+
+    def _freeze_watch(self):
+        """Donma bekçisi: pencere 2 sn'den uzun yanıt vermezse NEREDE takıldığını hata_log.txt'ye yazar."""
+        import traceback
+        main_id = threading.main_thread().ident
+        logged, last = 0.0, time.time()
+        while True:
+            time.sleep(0.5)
+            now = time.time()
+            lag = now - last - 0.5          # bekçinin kendisi de geç uyandıysa: tüm program durmuş (bellek/GIL)
+            last = now
+            if lag > 1.5:
+                ytmode.log(f"DONMA: tüm program {lag:.1f} sn durdu (bellek diske atılmış ya da ağır bir iş)")
+            stall = now - self._beat
+            if stall > 2.0 and now - logged > 10:
+                logged = now
+                try:
+                    fr = sys._current_frames().get(main_id)
+                    st = "".join(traceback.format_stack(fr, limit=8)) if fr else "?"
+                except Exception as e:
+                    st = repr(e)
+                ytmode.log(f"DONMA: pencere {stall:.1f} sn yanıt vermiyor. Takıldığı yer:\n{st}")
 
     def set_engine_text(self, t):
         self.engine_text = t

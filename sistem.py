@@ -212,9 +212,9 @@ class SystemTab:
             self._ocr = st
             if st.get("ok"):
                 lines.append("Ekran alıntısı (OCR): Windows OCR hazır" + (" · İbranice ✓" if st.get("he") else
-                             " · İbranice paketi yok (V3_KUR.bat)"))
+                             " · İbranice paketi yok (OCR_KUR.bat)"))
             else:
-                lines.append("Ekran alıntısı (OCR): Windows OCR yok → V3_KUR.bat çalıştır (şimdilik internet yedeği)")
+                lines.append("Ekran alıntısı (OCR): Windows OCR yok → OCR_KUR.bat çalıştır (şimdilik internet yedeği)")
         except Exception:
             pass
         return "\n".join(lines)
@@ -224,11 +224,11 @@ class SystemTab:
         while True:
             time.sleep(300)
             try:
-                self.trim_self(unload_after=900)
+                self.trim_self(unload_after=900, deep=False)
             except Exception:
                 pass
 
-    def trim_self(self, unload_after=None):
+    def trim_self(self, unload_after=None, deep=True):
         """Programın kendi belleğini toparla. unload_after: model bu kadar sn kullanılmadıysa GPU'dan boşalt."""
         freed_model = False
         eng = getattr(self.app, "engine", None)
@@ -241,11 +241,11 @@ class SystemTab:
         if yt is not None and hasattr(yt, "_wcache") and len(yt._wcache) > 1500:
             for _ in range(500):
                 yt._wcache.popitem(last=False)
-        gc.collect()
-        try:
-            ctypes.windll.psapi.EmptyWorkingSet(ctypes.windll.kernel32.GetCurrentProcess())
-        except Exception:
-            pass
+        # NOT: Programın kendi belleğini Windows'a geri vermek (EmptyWorkingSet) ve arka planda tam çöp toplama
+        # (gc.collect) bir sonraki tıklamada her şeyi diskten geri yükletiyordu -> pencere birkaç saniye donuyordu.
+        # Otomatik bakım artık bunu yapmaz; sadece elle "Hızlı tazele" denince hafif bir toplama yapılır.
+        if deep:
+            gc.collect(1)
         if freed_model:
             self.app.log_sys("Bakım: 15 dk kullanılmayan ses tanıma modeli ekran kartından boşaltıldı (gerekince yeniden açılır).")
             try:
@@ -323,7 +323,10 @@ class SystemTab:
             k32.OpenProcess.restype = ctypes.c_void_p
             psapi.EmptyWorkingSet.argtypes = [ctypes.c_void_p]
             k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            me = os.getpid()
             for pid in psutil.pids():
+                if pid == me:
+                    continue                       # kendimizi boşaltmayız: sonra donma yapar
                 h = k32.OpenProcess(0x1000 | 0x0100, False, pid)   # QUERY_LIMITED | SET_QUOTA
                 if h:
                     if psapi.EmptyWorkingSet(h):

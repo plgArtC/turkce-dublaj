@@ -21,6 +21,20 @@ def log(msg):
             f.write(time.strftime("%H:%M:%S ") + str(msg) + "\n")
     except Exception:
         pass
+
+def _rotate_log(limit=1_500_000, keep=300_000):
+    """Günlük büyüyüp durmasın: 1,5 MB'ı geçince son ~300 KB kalır."""
+    try:
+        if os.path.getsize(LOG_PATH) > limit:
+            with open(LOG_PATH, "rb") as f:
+                f.seek(-keep, 2)
+                tail = f.read()
+            tail = tail[tail.find(b"\n") + 1:]
+            with open(LOG_PATH, "wb") as f:
+                f.write(tail)
+    except Exception:
+        pass
+_rotate_log()
 TTS_SR = 24000
 
 # ------------------------------------------------------------------ altyazı çekme

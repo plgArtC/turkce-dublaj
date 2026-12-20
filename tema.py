@@ -33,3 +33,36 @@ def f(size, *style):
         rest = tuple(s for s in style if s != "bold")
         return (UIB, size) + rest if UIB != UI else (UI, size, "bold") + rest
     return (UI, size) + style
+
+
+# ---------------------------------------------------------------- kalıcı yazı tipleri (v3.5)
+# Tuval yazılarına font=("Segoe UI", 14) gibi verilince Tk, o yazı silinince yazı tipini de atıyor ve
+# bir sonrakinde Windows'tan baştan arıyor (İbranice için yedek yazı tipi taraması dahil). Fare kelimeden
+# kelimeye geçtikçe bu yüzlerce kez oluyor ve pencere donuyordu. Burada her yazı tipi BİR kez oluşur, saklanır.
+import tkinter as _tk
+_fc = {}
+
+def ft(spec):
+    if not isinstance(spec, tuple) or len(spec) < 2:
+        return spec
+    f = _fc.get(spec)
+    if f is None:
+        import tkinter.font as tkfont
+        st = spec[2:]
+        f = tkfont.Font(family=spec[0], size=int(spec[1]), weight="bold" if "bold" in st else "normal",
+                        slant="italic" if "italic" in st else "roman")
+        _fc[spec] = f
+    return f
+
+class Canvas(_tk.Canvas):
+    """tk.Canvas ile aynı; sadece yazı tiplerini kalıcı nesnelerden verir."""
+    def create_text(self, *a, **kw):
+        if "font" in kw:
+            kw["font"] = ft(kw["font"])
+        return super().create_text(*a, **kw)
+
+    def itemconfigure(self, tagOrId, cnf=None, **kw):
+        if "font" in kw:
+            kw["font"] = ft(kw["font"])
+        return super().itemconfigure(tagOrId, cnf, **kw)
+    itemconfig = itemconfigure

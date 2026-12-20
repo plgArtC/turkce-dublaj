@@ -13,11 +13,11 @@ Tasarım ilkeleri (öğrenme araştırmasından):
  * Eş parlaklıkta pastel renkler: hiçbir kelime diğerini bastırmaz, sadece eşleşme vurgulanır.
  * Aktif hatırlama + aralıklı tekrar (testing effect, Leitner): kartlarda önce sor, sonra göster.
 """
-import os, json, re, time, random, threading
+import os, json, re, time, random, threading, types
 import tema as T
 import tkinter as tk
 import customtkinter as ctk
-from learn import core, PALETTE
+from learn import core, PALETTE, _log
 from dil import NATIVE, LEARN, LEARN_SCRIPT
 from hazir_cumleler import READY
 from kelimeler import WORDS
@@ -132,7 +132,7 @@ class StudyTab:
         self.fav_btn = ctk.CTkButton(head, text="☆ Favori", width=90, fg_color="transparent", hover_color="#33334A",
                                      command=self.toggle_fav)
         self.fav_btn.pack(side="right")
-        self.cv = tk.Canvas(self.card, bg=TINT["ready"][0], highlightthickness=0, bd=0)
+        self.cv = T.Canvas(self.card, bg=TINT["ready"][0], highlightthickness=0, bd=0)
         self.cv.pack(fill="both", expand=True, padx=6, pady=6)
         self.cv.bind("<Configure>", lambda e: self.redraw())
 
@@ -296,6 +296,7 @@ class StudyTab:
         it = self.cur_item()
         self.count.configure(text=f"{self.list_name}  •  {self.pos + 1} / {len(self.items)}" if self.items else "Bu listede cümle yok")
         self.res = None
+        self._say_mode = None
         self.cv.delete("all")
         if not it:
             self.cv.create_text(20, 20, anchor="nw", fill=DIM, font=(T.UI, 15),
@@ -403,6 +404,7 @@ class StudyTab:
         self._drawn = (id(res), W, H)
         cv.delete("all")
         self.hide_tip()
+        self._hv_cur = None
         bg = cv.cget("bg")
         self.bg = bg
         cards = self.store.d["cards"]
@@ -410,57 +412,73 @@ class StudyTab:
         tcol = [res["tcolor"].get(j, DIM) for j in range(len(res["tr"]))]
         hcol = [res["tcolor"].get(pairs[i][0], TXT) if i in pairs else TXT for i in range(len(res["he"]))]
         self.tcol, self.hcol = tcol, hcol
-        ts = self._measure(res["tr"], TR_FONT)
-        hs = self._measure(res["he"], HE_FONT)
-        tr_rows, he_rows = self._rows(ts, W, 18), self._rows(hs, W, 26)
-        tr_h = sum(max(ts[k][1] for k in r) for r, _ in tr_rows) + 14 * (len(tr_rows) - 1)
-        he_h = sum(max(hs[k][1] for k in r) for r, _ in he_rows) + 74 * (len(he_rows) - 1)
-        total = tr_h + 110 + he_h + 48
-        y0 = max(215, (H - total) // 2 + 60)                  # dikeyde ortala
-        tb, y = self._place(res["tr"], ts, tr_rows, y0, False, tcol, TR_FONT, "t", W, 18, 14)
-        hb, y2 = self._place(res["he"], hs, he_rows, y + 96, True, hcol, HE_FONT, "h", W, 26, 74)
+        small = H < 560                   # pencere kısaysa yazılar biraz küçülür, her şey sığar
+        self.hef = (HE_FONT[0], 32 if small else HE_FONT[1])
+        self.trf = (TR_FONT[0], 20 if small else TR_FONT[1])
+        ts = self._measure(res["tr"], self.trf)
+        hs = self._measure(res["he"], self.hef)
+        tr_rows, he_rows = self._rows(ts, W, 18), self._rows(hs, W, 30)
+        HE_EXTRA = 58 if small else 62    # İbranice kelimenin ALTINDA: Türkçe anlamı + okunuş + kart düğmesi
+        tr_h = sum(max(ts[k][1] for k in r) for r, _ in tr_rows) + 10 * (len(tr_rows) - 1)
+        he_h = sum(max(hs[k][1] for k in r) for r, _ in he_rows) + HE_EXTRA * len(he_rows) + 8 * (len(he_rows) - 1)
+        top = 22 + 150 + (12 if small else 22)                # bilgi kutusunun altı
+        gap = 52 if H - top - tr_h - he_h > 70 else 26        # Türkçe ile İbranice arası (yakın)
+        total = tr_h + gap + he_h
+        y0 = top + max(0, (H - top - total - 16) // 2)
+        tb, y = self._place(res["tr"], ts, tr_rows, y0, False, tcol, self.trf, "t", W, 18, 10)
+        hb, y2 = self._place(res["he"], hs, he_rows, y + gap, True, hcol, self.hef, "h", W, 30, HE_EXTRA + 8)
         self.tb, self.hb = tb, hb
-        self.learner.prefetch_audio([w for w in res["he_core"] if w])
-        # okunuş + kart kutusu
+        # önce cümlenin tamamı, sonra kelimeler: "dinle"ye basınca beklemeden çalsın
+        self.learner.prefetch_audio([w for w in res["he_core"] if w], first=res.get("he_full"))
+        # her İbranice kelimenin hemen altında: Türkçe anlamı, okunuşu, kart düğmesi (birbirine yakın, tek blok)
         for i, b in enumerate(hb):
             if not b: continue
             cx = (b[0] + b[2]) // 2
+            yy = b[3] - 4
             g = re.split(r"[;,(]", res["gloss"][i] or "")[0].strip()
-            if g:   # İbranice kelimenin üstünde Türkçe anlamı
-                cv.create_text(cx, b[1] + 4, text=g[:24], font=(T.UI, 12, "bold"),
-                               fill=self.hcol[i] if i in pairs else "#FFD54F", anchor="s")
+            if g:
+                cv.create_text(cx, yy, text=g[:24], font=(T.UI, 13, "bold"),
+                               fill=self.hcol[i] if i in pairs else "#FFD54F", anchor="n")
             if res["rm"][i]:
-                cv.create_text(cx, b[3] + 4, text=res["rm"][i], font=RM_FONT, fill="#9AA3B5", anchor="n")
+                cv.create_text(cx, yy + 20, text=res["rm"][i], font=RM_FONT, fill="#9AA3B5", anchor="n")
             c = res["he_core"][i]
             if c:
                 on = c in cards
-                cv.create_text(cx, b[3] + 24, text="★ kartta" if on else "＋ kart", font=(T.UI, 10),
+                cv.create_text(cx, yy + 40, text="★ kartta" if on else "＋ kart", font=(T.UI, 10),
                                fill="#81C784" if on else "#596072", anchor="n", tags=(f"c{i}",))
                 cv.tag_bind(f"c{i}", "<Button-1>", lambda e, i=i: self.toggle_card(i))
                 cv.tag_bind(f"c{i}", "<Enter>", lambda e, i=i: cv.itemconfigure(f"c{i}", fill="#C5CAE9"))
                 cv.tag_bind(f"c{i}", "<Leave>", lambda e, i=i, on=on: cv.itemconfigure(
                     f"c{i}", fill="#81C784" if on else "#596072"))
-        # soluk ipler
+        # eşleşme çizgisi: Türkçe kelimenin altından inip yatay gidip İbranice kelimenin üstüne inen tek,
+        # ince, köşeleri yuvarlak bir çizgi. Karışıklık olmasın diye sadece kelimenin üstüne gelince görünür.
         self.ropes = {}
+        trB = max((b[3] for b in tb if b), default=0)
+        heT = min((b[1] for b in hb if b), default=trB + 40)
+        lane = trB + max(10, (heT + 10 - trB) * 0.45)
         for i, js in pairs.items():
             for j in js:
                 if hb[i] and tb[j]:
                     col = res["tcolor"][j]
-                    x1, y1 = (tb[j][0] + tb[j][2]) / 2, tb[j][3] + 6
-                    x2, yb = (hb[i][0] + hb[i][2]) / 2, hb[i][1] - 18
-                    k = (yb - y1) * 0.5
-                    pts = (x1, y1, x1, y1 + k, x2, yb - k, x2, yb)
-                    glow = cv.create_line(*pts, smooth=True, splinesteps=36, fill=bg, width=9, capstyle="round")
-                    ln = cv.create_line(*pts, smooth=True, splinesteps=36, fill=blend(col, bg, 0.22), width=1.6,
-                                        capstyle="round")
-                    cv.tag_lower(ln); cv.tag_lower(glow)
-                    self.ropes.setdefault(i, []).append((ln, glow, col, j))
+                    x1, y1 = (tb[j][0] + tb[j][2]) / 2, tb[j][3] - 3
+                    x2, y2 = (hb[i][0] + hb[i][2]) / 2, hb[i][1] + 9
+                    pts = self._elbow(x1, y1, x2, y2, lane)
+                    ln = cv.create_line(*pts, fill=col, width=1.6, capstyle="round", joinstyle="round",
+                                        state="hidden")
+                    d1 = cv.create_oval(x1 - 2.5, y1 - 2.5, x1 + 2.5, y1 + 2.5, fill=col, outline="", state="hidden")
+                    d2 = cv.create_oval(x2 - 3, y2 - 3, x2 + 3, y2 + 3, fill=col, outline="", state="hidden")
+                    for it in (ln, d1, d2):
+                        cv.tag_lower(it)
+                    self.ropes.setdefault(i, []).append(((ln, d1, d2), col, j))
         # cümleyi baştan sona oku (solda)
         cy = (hb[0][1] + hb[0][3]) // 2 if hb and hb[0] else y2
-        self._rrect(22, cy - 26, 74, cy + 26, 26, fill="#262A3E", outline="#3F4766", tags=("say",))
-        cv.create_text(48, cy, text="▶", font=(T.UI, 17), fill="#FFE082", tags=("say",))
-        cv.create_text(48, cy + 40, text="dinle", font=(T.UI, 10), fill="#596072")
-        cv.tag_bind("say", "<Button-1>", lambda e: self.learner.say(res["he_full"]))
+        self._rrect(22, cy - 26, 74, cy + 26, 26, fill="#262A3E", outline="#3F4766", tags=("say", "say_bg"))
+        cv.create_text(48, cy, text="▶", font=(T.UI, 17), fill="#FFE082", tags=("say", "say_ic"))
+        cv.create_text(48, cy + 40, text="dinle", font=(T.UI, 10), fill="#596072", tags=("say_lb",))
+        cv.tag_bind("say", "<Button-1>", lambda e: self.say_click())
+        cv.tag_bind("say", "<Enter>", lambda e: cv.itemconfigure("say_bg", fill="#323750"))
+        cv.tag_bind("say", "<Leave>", lambda e: cv.itemconfigure("say_bg", fill="#262A3E"))
+        self._say_show()
         for i in range(len(res["he"])):
             cv.tag_bind(f"h{i}", "<Enter>", lambda e, i=i: self.hover_he(i, True, e))
             cv.tag_bind(f"h{i}", "<Leave>", lambda e, i=i: self.hover_he(i, False))
@@ -577,7 +595,12 @@ class StudyTab:
         path = self.learner.image(*img_words)
         if path:
             try:
-                im = tk.PhotoImage(file=path)
+                cache = self.__dict__.setdefault("_img_cache", {})
+                im = cache.get(path)
+                if im is None:
+                    if len(cache) > 60:
+                        cache.clear()
+                    im = cache[path] = tk.PhotoImage(file=path)
                 self._panel_img = im
                 self._rrect(x0 + 16, y0 + 23, x0 + 120, y0 + 127, 14, fill=blend("#FFFFFF", self.bg, 0.07),
                             outline="", tags=("panel",))
@@ -623,18 +646,89 @@ class StudyTab:
                 self.app.post(lambda: self._panel_tok is token and self.show_panel(he, rm, tr_word, gg, r, [tr_word]))
             threading.Thread(target=work, daemon=True).start()
 
+    # --- "dinle": tıkla -> çal; çalarken / hazırlanırken tekrar tıkla -> dur
+    def say_click(self):
+        res = self.res
+        if not res or not res.get("he_full"):
+            return
+        if getattr(self, "_say_mode", None):
+            self._say_mode = None
+            self.learner.say_stop()
+            self._say_show()
+            return
+        self._say_mode = "load"
+        self._say_show()
+        my = object()
+        self._say_tok = my
+        def started(sec):
+            self.app.post(lambda: self._say_tok is my and self._say_playing())
+        def failed():
+            self.app.post(lambda: self._say_tok is my and self._say_end())
+        self.learner.say(res["he_full"], on_start=started, on_end=failed)
+        self._say_ltok = self.learner.say_token
+        self._say_show()
+
+    def _say_playing(self):
+        if self._say_mode is None:
+            return
+        self._say_mode = "play"
+        self._say_show()
+        my = self._say_tok
+        def poll():
+            if self._say_tok is not my or self._say_mode != "play":
+                return
+            # başka bir ses (kelimenin üstüne gelme) başladıysa ya da bittiyse düğme eski haline döner
+            if self.learner.say_token != self._say_ltok or self.learner.say_left() <= 0.02:
+                self._say_end()
+            else:
+                self.cv.after(150, poll)
+        self.cv.after(150, poll)
+
+    def _say_end(self):
+        self._say_mode = None
+        self._say_show()
+
+    def _say_show(self):
+        m = getattr(self, "_say_mode", None)
+        ic, lb = {"load": ("…", "hazırlanıyor"), "play": ("■", "durdur")}.get(m, ("▶", "dinle"))
+        try:
+            self.cv.itemconfigure("say_ic", text=ic)
+            self.cv.itemconfigure("say_lb", text=lb, fill="#8E96B0" if m else "#596072")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _elbow(x1, y1, x2, y2, lane):
+        """(x1,y1)'den aşağı -> lane hizasında yatay -> (x2,y2)'ye aşağı; köşeler yumuşak."""
+        import math
+        dx = x2 - x1
+        if abs(dx) < 4:
+            return [x1, y1, x1, (y1 + y2) / 2, x2, y2]
+        sgn = 1 if dx > 0 else -1
+        r = max(0.0, min(9.0, abs(dx) / 2, (lane - y1) * 0.8, (y2 - lane) * 0.8))
+        pts = [x1, y1]
+        for k in range(7):                      # 1. köşe: aşağı -> yana
+            t = math.pi / 2 * k / 6
+            pts += [x1 + sgn * r * (1 - math.cos(t)), lane - r + r * math.sin(t)]
+        for k in range(7):                      # 2. köşe: yana -> aşağı
+            t = math.pi / 2 * k / 6
+            pts += [x2 - sgn * r + sgn * r * math.sin(t), lane + r - r * math.cos(t)]
+        pts += [x2, y2]
+        return pts
+
     # ---------------------------------------------------------------- etkileşim
     def _reset_fx(self):
         cv = self.cv
         if self.blink_job:
             cv.after_cancel(self.blink_job); self.blink_job = None
         cv.delete("fx")
-        for k, c in enumerate(self.hcol): cv.itemconfigure(f"h{k}", fill=c, font=HE_FONT)
-        for k, c in enumerate(self.tcol): cv.itemconfigure(f"t{k}", fill=c, font=TR_FONT)
+        hef, trf = getattr(self, "hef", HE_FONT), getattr(self, "trf", TR_FONT)
+        for k, c in enumerate(self.hcol): cv.itemconfigure(f"h{k}", fill=c, font=hef)
+        for k, c in enumerate(self.tcol): cv.itemconfigure(f"t{k}", fill=c, font=trf)
         for lst in getattr(self, "ropes", {}).values():
-            for ln, glow, col, j in lst:
-                cv.itemconfigure(ln, fill=blend(col, self.bg, 0.22), width=1.6)
-                cv.itemconfigure(glow, fill=self.bg)
+            for ids, col, j in lst:
+                for it in ids:
+                    cv.itemconfigure(it, state="hidden")
 
     def _light(self, i, on, speak=True):
         res, cv = self.res, self.cv
@@ -644,16 +738,17 @@ class StudyTab:
             self.hide_tip(); return
         if speak and res["he_core"][i]:
             self.learner.say(res["he_core"][i])
-        js = [j for _, _, _, j in self.ropes.get(i, [])]
+        js = [j for _, _, j in self.ropes.get(i, [])]
         col = self.hcol[i]
-        # ipler parlar (renkli çizgi + yumuşak hale)
-        for ln, glow, c, j in self.ropes.get(i, []):
-            cv.itemconfigure(ln, fill=c, width=3)
-            cv.itemconfigure(glow, fill=blend(c, self.bg, 0.25))
-            cv.tag_raise(glow); cv.tag_raise(ln)
+        # eşleşme çizgisi görünür (ince, zarif)
+        for ids, c, j in self.ropes.get(i, []):
+            for it in ids:
+                cv.itemconfigure(it, state="normal")
+                cv.tag_raise(it)
         # eşleşen kelimeler hafif büyür ve parlar
-        big_he = (HE_FONT[0], HE_FONT[1] + 4)
-        big_tr = (TR_FONT[0], TR_FONT[1] + 2)
+        hef, trf = getattr(self, "hef", HE_FONT), getattr(self, "trf", TR_FONT)
+        big_he = (hef[0], hef[1] + 4)
+        big_tr = (trf[0], trf[1] + 2)
         cv.itemconfigure(f"h{i}", font=big_he, fill="#FFFFFF")
         for j in js:
             cv.itemconfigure(f"t{j}", font=big_tr, fill="#FFFFFF")
@@ -676,14 +771,58 @@ class StudyTab:
                 self.blink_job = None
         pulse()
 
+    # --- fare kelimelerin üstünde gezerken iş birikmesin (eskiden donmanın bir sebebi buydu):
+    # aynı kelimeye tekrar girişte hiçbir şey yapılmaz; çıkışta 70 ms beklenir (başka kelimeye geçildiyse
+    # doğrudan ona geçilir); hızlıca üstünden geçilen kelimeler için hiç iş yapılmaz.
     def hover_he(self, i, on, e=None):
+        self._hover(("h", i), on, e)
+
+    def hover_tr(self, j, on, e=None):
+        self._hover(("t", j), on, e)
+
+    def _hover(self, key, on, e):
+        cv = self.cv
+        if getattr(self, "_hv_leave", None):
+            cv.after_cancel(self._hv_leave); self._hv_leave = None
+        if getattr(self, "_hv_job", None):
+            cv.after_cancel(self._hv_job); self._hv_job = None
+        if on:
+            if getattr(self, "_hv_cur", None) == key:
+                return
+            ev = types.SimpleNamespace(x=e.x, y=e.y) if e is not None else None
+            self._hv_job = cv.after(20, lambda: self._hover_apply(key, ev))
+        else:
+            self._hv_leave = cv.after(70, self._hover_clear)
+
+    def _hover_apply(self, key, ev):
+        self._hv_job = None
+        if not self.res:
+            return
+        self._hv_cur = key
+        t0 = time.perf_counter()
+        try:
+            (self._hover_he_do if key[0] == "h" else self._hover_tr_do)(key[1], True, ev)
+        finally:
+            dt = time.perf_counter() - t0
+            if dt > 0.3:
+                _log(f"YAVAŞ: kelime üstüne gelme {dt * 1000:.0f} ms ({key[0]}{key[1]})")
+
+    def _hover_clear(self):
+        self._hv_leave = None
+        if getattr(self, "_hv_cur", None) is not None:
+            self._hv_cur = None
+            self._reset_fx(); self.hide_tip()
+
+    def _hover_he_do(self, i, on, e=None):
+        # Bilgi sadece üstteki kutuda gösterilir. (Eskiden imlecin yanında ikinci bir kutu da çıkıyordu:
+        # aynı bilgiyi tekrar ediyor, kelimenin üstüne binip fareyi kelimeden "çıkarıyor", iki kutu
+        # sırayla öne geçip titriyordu.)
         self._light(i, on)
         if on and e is not None:
-            self.show_tip(e, i)
             js = self.res["pairs"].get(i, [])
             self._fill_panel_for(i=i, tr_word=self.res["tr"][js[0]] if js else None)
 
-    def hover_tr(self, j, on, e=None):
+    def _hover_tr_do(self, j, on, e=None):
         res = self.res
         if not res: return
         hs = [i for i, js in res["pairs"].items() if j in js]
@@ -692,23 +831,18 @@ class StudyTab:
         if hs:
             self._light(hs[0], True)
             if e is not None:
-                self.show_tip(e, hs[0], tr_word=res["tr"][j])
                 self._fill_panel_for(i=hs[0], tr_word=res["tr"][j])
         elif e is not None:
             self._reset_fx()
             w = core(res["tr"][j])
-            self.show_tip(e, None, tr_word=w)
+            self.show_panel(w, "", "çevriliyor…", "", "", [w])
             def work():
                 try:
                     he, rm, _ = self.learner._gtx(w, NATIVE, LEARN, rm=True)
                 except Exception:
                     return
                 self.learner.say(he)
-                self.app.post(lambda: self._fill_panel_for(tr_word=w, he=he, rm=rm))
-                r = self.learner.root(core(he)) if " " not in he.strip() else ""
-                self.app.post(lambda: self.tip_info and self.tip_info.get("tr") == w and self._fill_tip(
-                    [(he, "he"), (f"[{rm}]" if rm else "", "rm"), (w, "mean"),
-                     (f"kök  {root_text(r)}" if r else "", "root")]))
+                self.app.post(lambda: self._hv_cur == ("t", j) and self._fill_panel_for(tr_word=w, he=he, rm=rm))
             threading.Thread(target=work, daemon=True).start()
 
     # --- imlecin hemen üstünde şık bilgi kutusu (yazıyı kapatmaz)

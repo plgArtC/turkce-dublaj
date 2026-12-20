@@ -39,6 +39,8 @@ subtitles into **language‑learning lessons** (Turkish ↔ Hebrew by default �
 - İlk kurulumda **`OCR_KUR.bat`** çalıştır (Pillow, Windows OCR bağlantısı ve İngilizce/Türkçe/İbranice OCR dil paketleri).
 
 ### 📊 Sistem sekmesi (v3)
+- **(v3.5)** Otomatik bakım programın kendi belleğini artık diske atmaz (sonraki tıklamada donma yapıyordu).
+  Pencere 2 sn'den uzun takılırsa *donma bekçisi* nerede takıldığını `hata_log.txt`'ye yazar; günlük kendini küçültür.
 - CPU, GPU, RAM ve internet için canlı grafik, internet gecikmesi, programın kendi bellek/çeviri durumu.
 - **🧹 Hızlı tazele:** boşta bekleyen RAM'i geri al, 1 günden eski geçici dosyaları sil, DNS önbelleğini yenile
   (belge/ayar silinmez, önce onay sorar). Program kendi çöpünü düzenli toplar, kullanılmayan ses modelini ekran kartından boşaltır.
@@ -51,6 +53,9 @@ subtitles into **language‑learning lessons** (Turkish ↔ Hebrew by default �
   **kutusuz** (sadece dış hatlı yazı) mod, yazı parlaklığı.
 - **Öğretici sekmesi:** Dilbilim ilkelerine göre seçilmiş **100 hazır cümle** (sıklık + kalıp öğrenme),
   kendi cümlelerin, altyazıdan / ekrandan gelenler, favoriler. Kelime bilgisi: tür, cinsiyet, zaman, **kök (שורש)**, resim.
+  **(v3.5)** Türkçe ve İbranice satırlar yakın; anlam ve okunuş her İbranice kelimenin altında. Kelimenin üstüne gelince
+  eşini gösteren ince, köşeli tek bir çizgi çıkar. Cümle sesi kart açılınca önceden hazırlanır: **dinle** anında çalar
+  (▶ / … / ■ durdur), Edge sesi gelmezse Google / Windows sesine geçer.
 - **Kelime kartları:** Aralıklı tekrar (Leitner), 4 mod (Tanı / Hatırla / Dinle / Test), kök ailesi, örnek cümle,
   günlük hedef ve seri. **21 kategoride ~600 kelime** (fiil, zamir, edat, sıfat, zarf, soru + konular), kart karta tıklayınca çevrilir ve okunur.
 - **Tarayıcıda kelime bilgisi:** Herhangi bir sitede **Shift** basılıyken farenin altındaki kelimenin İbranicesi + sesi
