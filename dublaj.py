@@ -665,7 +665,8 @@ class App(ctk.CTk):
         tb = self.txt._textbox
         tb.configure(padx=12, pady=8, spacing1=2, spacing3=2)
         tb.tag_config("orig", foreground="#8B8FA3", font=T.f(13), spacing1=6)
-        tb.tag_config("tr", foreground="#F3F4F7", font=T.f(16, "bold"), spacing3=8)
+        tb.tag_config("tr", foreground="#F3F4F7", font=T.f(16, "bold"), spacing3=2)
+        tb.tag_config("he", foreground="#9FD0FF", font=(T.UIB, 17), justify="right", spacing3=8, rmargin=6)
         tb.tag_config("who", foreground="#FF9E9E", font=T.f(10, "bold"), spacing1=8)
         tb.tag_config("sys", foreground="#FFD27A", font=T.f(12), spacing1=4, spacing3=4)
         # ekran alıntısı kartı: ayrı renkli kutu
@@ -957,12 +958,42 @@ class App(ctk.CTk):
         parts.append((r["text"] + "\n", "ocr_src"))
         self._append(parts)
 
-    def log_pair(self, o, tr, who, t, sub=None):
+    def log_pair(self, o, tr, who, t, sub=None, he=None):
+        """Canlı çeviri: kaynak + Türkçe + İbranice (İbranicesi hazır değilse arkadan gelip yerine oturur)."""
         def f():
-            self._append([(f"{who.upper()}\n", "who"), (o + "\n", "orig"), (tr + "\n", "tr")])
+            if who == "TR→İbranice":                  # Türkçe video: aslı Türkçe, çevirisi İbranice
+                self._append([(f"{who.upper()}\n", "who"), (o + "\n", "tr"), (tr + "\n", "he")])
+            else:
+                self._append([(f"{who.upper()}\n", "who"), (o + "\n", "orig"), (tr + "\n", "tr")])
+                if he:
+                    self._append([(he + "\n", "he")])
+                elif tr:
+                    tb = self.txt._textbox
+                    self._hm = getattr(self, "_hm", 0) + 1
+                    mk = f"he{self._hm}"
+                    tb.mark_set(mk, "end-1c")
+                    tb.mark_gravity(mk, "left")
+                    threading.Thread(target=self._fill_he, args=(tr, mk), daemon=True).start()
             if self.sub:
                 self.sub.show(sub or tr)
         self.post(f)
+
+    def _fill_he(self, tr, mk):
+        try:
+            import ceviri
+            he = ceviri.translate(tr, "tr", "iw")
+        except Exception:
+            return
+        def g():
+            tb = self.txt._textbox
+            try:
+                self.txt.configure(state="normal")
+                tb.insert(mk, he + "\n", "he")
+                tb.mark_unset(mk)
+                self.txt.configure(state="disabled")
+            except Exception:
+                pass
+        self.post(g)
     def _append(self, parts):
         self.txt.configure(state="normal")
         for s, tag in parts:

@@ -598,6 +598,8 @@ class Subtitle(tk.Toplevel):
         if self.visible:
             L += [("study", self.flash.get("study", "＋  Öğreticiye"), self.send_to_study, "#D6D9E4"),
                   ("rec", self.flash.get("rec", "⟳  Toparlan"), self.recover, "#8FAEFF")]
+        else:                                   # küçük çubukta da toparlan elinin altında
+            L.append(("rec", self.flash.get("rec", "⟳"), self.recover, "#8FAEFF"))
             if self.res and self.mode == "learn":
                 L.append(("say", "▶  Oku", lambda: self.learner.say(self.res["he_full"]), "#FFD27A"))
         R = []
@@ -987,7 +989,7 @@ class Subtitle(tk.Toplevel):
         yt = getattr(self.app, "yt", None)
         if yt:
             yt.recover()
-            self._flash("rec", "…  toparlanıyor")
+            self._flash("rec", "…  toparlanıyor" if self.visible else "…")
 
     def send_to_study(self):
         st = getattr(self.app, "study", None)

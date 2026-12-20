@@ -328,6 +328,14 @@ class YTDubber:
         self.hb = {}            # her işçinin son nefes zamanı
         self.progress = {}
         self.workers = {}
+        import ses as _ses
+        self.ses = _ses
+        self.player = _ses.Player(TTS_SR)          # sürekli açık ses akışı (kesilmesiz)
+        self.synth_tok = 0                         # takılan ses işçisini yenisiyle değiştirmek için
+        self.edge_fail = 0                         # Edge sesi art arda kaç kez gelmedi
+        self.edge_off_until = 0.0                  # Edge dinlendiriliyor (yedek ses kullanılıyor)
+        self.missed = []                           # sesi hazır olmadığı için atlanan cümlelerin zamanları
+        self.heals = []
         for name, fn in (("çalma", self._tick_loop), ("ses", self._synth_loop), ("plan", self._ui_loop),
                          ("çeviri", self._translate_loop)):
             self._spawn(name, fn)
@@ -406,6 +414,15 @@ class YTDubber:
                     if stage and time.time() - last_warn.get(stage, 0) > 10:
                         last_warn[stage] = time.time()
                         log(f"DENETÇİ: yaklaşan cümle #{i} '{stage}' aşamasında bekliyor (t={t:.1f})")
+                    # ses işçisi takıldı mı? (12 sn'dir hiçbir şey üretmedi ve sıradaki cümlenin sesi yok)
+                    if stage == "ses" and time.time() - self.hb.get("ses", time.time()) > 12:
+                        self.heal("ses işçisi 12 sn'dir cevap vermiyor")
+                # son 30 sn'de 3+ cümle sesi gelmediği için atlandıysa: kendini toparla
+                nowt = time.time()
+                self.missed = [x for x in self.missed if nowt - x < 30]
+                if len(self.missed) >= 3:
+                    self.missed = []
+                    self.heal("son 30 sn'de 3 cümlenin sesi yetişmedi")
                 n = len(g)
                 self.stage_text = (f"altyazı ✓ {n}  ·  çeviri {sum(1 for x in g if x.get('tr'))}/{n}  ·  "
                                    f"ses hazır {sum(1 for k in self.audio if k >= self.idx)}  ·  çalma ✓")
@@ -481,6 +498,24 @@ class YTDubber:
         self.nosubs.discard(vid); self.failed.discard(vid)
         self.last_need = 0
         self.app.status("YouTube altyazısı alınıyor…")
+
+    def heal(self, reason):
+        """Hafif toparlanma (altyazıyı baştan istemeden): takılan ses işçisini yenisiyle değiştir, çalmayı
+        şimdiki yere hizala. 1 dk içinde 3. kez gerekirse tam toparlanma yapılır."""
+        now = time.time()
+        self.heals = [x for x in self.heals if now - x < 60] + [now]
+        log(f"KENDİNİ TOPARLA: {reason} (1 dk içinde {len(self.heals)}. kez)")
+        if len(self.heals) >= 3:
+            self.heals = []
+            self.recover("otomatik: " + reason)
+            return
+        self.synth_tok += 1
+        self._spawn("ses", self._synth_loop)
+        t = self.video_time()[0]
+        if t is not None:
+            self._stop_audio()
+            self._seek_to(t)
+        self.app.status("Dublaj takıldı, kendini toparladı ✓")
 
     def recover(self, reason="elle"):
         """Kendini toparla: mevcut sekmeyi/videoyu baştan anla, altyazıyı yeniden iste."""
@@ -707,6 +742,17 @@ class YTDubber:
                     by.setdefault((g.get("sl", "auto"), g.get("tl", NATIVE)), []).append(g)
                 for (sl, tl), gs in by.items():
                     translate_all(self.http, gs, sl, tl)
+                    if tl == NATIVE:                # canlı çeviride İbranicesi de olsun (aynı paket, tek istek)
+                        try:
+                            todo_he = [g for g in gs if not g.get("he") and g.get("lang") != "he"]
+                            if todo_he:
+                                import ceviri
+                                outs = ceviri.translate("\n".join(g["src"] for g in todo_he), sl, LEARN).split("\n")
+                                if len(outs) == len(todo_he):
+                                    for g, h in zip(todo_he, outs):
+                                        g["he"] = h.strip()
+                        except Exception as e:
+                            log(f"ÇEVİRİ (İbranice) hata: {e!r}")
                     for g in gs:
                         if tl == NATIVE and g.get("lang") != "he" and (
                                 (g.get("tr") and same_text(g["src"], g["tr"])) or is_turkish_text(g["src"])):
@@ -746,7 +792,7 @@ class YTDubber:
         asyncio.set_event_loop(loop)
         async def batch(items):
             return await asyncio.gather(*[make(*it) for it in items], return_exceptions=True)
-        async def one(text, rate, voice, pitch):
+        async def edge(text, rate, voice, pitch):
             com = edge_tts.Communicate(text, voice, rate=f"{'+' if rate >= 0 else ''}{int(rate)}%", pitch=pitch)
             b = bytearray()
             async for ch in com.stream():
@@ -754,6 +800,32 @@ class YTDubber:
                     b.extend(ch["data"])
             pcm = miniaudio.decode(bytes(b), output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=TTS_SR)
             return trim_silence(np.frombuffer(pcm.samples, np.int16).astype(np.float32) / 32768.0)
+        async def one(text, rate, voice, pitch, lang="tr"):
+            """Önce Edge sesi (zaman sınırlı, 1 kez tekrar). Gelmezse Google sesi, o da olmazsa Windows sesi.
+            Edge art arda 3 kez gelmezse 1 dk dinlendirilir: dublaj susmasın."""
+            if time.time() >= self.edge_off_until:
+                for attempt in range(2):
+                    try:
+                        a = await asyncio.wait_for(edge(text, rate, voice, pitch), timeout=7 if attempt == 0 else 9)
+                        if len(a) > TTS_SR // 10:
+                            self.edge_fail = 0
+                            return self.ses.polish(a)
+                    except Exception as e:
+                        log(f"SES Edge hata ({attempt + 1}. deneme): {e!r}")
+                self.edge_fail += 1
+                if self.edge_fail >= 3:
+                    self.edge_off_until = time.time() + 60
+                    log("SES: Edge sesi art arda gelmedi -> 60 sn yedek sesle devam")
+                    self.app.log_sys("Seslendirme servisi yavaşladı: dublaj kesilmesin diye 1 dk yedek sesle devam ediliyor.")
+            loop_ = asyncio.get_running_loop()
+            a, name = await loop_.run_in_executor(None, self.ses.fallback_tts, text, lang)
+            if a is None:
+                raise RuntimeError("hiçbir ses servisi cevap vermedi")
+            log(f"SES yedek ({name}) kullanıldı")
+            sp = 1 + max(0.0, float(rate)) / 100
+            if sp > 1.03:
+                a = self.ses.tsm(a, sp)
+            return self.ses.polish(trim_silence(a))
         async def make(i, g, gen, vrate):
             vm = self.app.cfg.get("voice_mode", "Karakterlere göre")
             if g.get("silent") or (g.get("lang") == "he" and not self.app.cfg.get("tr_he_voice", True)):
@@ -781,7 +853,7 @@ class YTDubber:
             if cps and slot > 0.4 and n > 8:
                 if n / (cps * (1 + base / 100)) > slot * 1.03:
                     r0 = min(n / (cps * slot) * 100 - 100 + 4, 90)
-            a = await one(g["tr"], r0, voice, pitch)
+            a = await one(g["tr"], r0, voice, pitch, lk)
             dur = len(a) / TTS_SR
             if dur > 0.4 and n > 8:
                 c = n / (dur * (1 + r0 / 100))
@@ -791,14 +863,19 @@ class YTDubber:
                 need = (1 + r0 / 100) * dur / slot
                 newr = min(need * 100 - 100, 90)
                 if newr > r0 + 3:
-                    a = await one(g["tr"], newr, voice, pitch)
+                    a = await one(g["tr"], newr, voice, pitch, lk)
             if gen == self.gen:
                 self.audio[i] = a
             if self.app.cfg.get("learn_he") and getattr(self.app, "learner", None):
                 self.app.learner.prefetch(g["src"] if g.get("lang") == "he" else g["tr"])
+        my_tok = self.synth_tok
         while True:
+            if my_tok != self.synth_tok:          # yerine yenisi başlatıldı (takılmıştı): bu işçi biter
+                log("SES işçisi değiştirildi, eskisi kapandı")
+                return
             try:
                 if not (self.eng.running and self.eng.yt_active and self.groups):
+                    self.hb["ses"] = time.time()
                     time.sleep(0.15); continue
                 gen, groups = self.gen, self.groups
                 t, paused, vrate = self.video_time()
@@ -835,9 +912,7 @@ class YTDubber:
     # --- zamanlayıcı: her cümleyi videodaki anında çal
     def _stop_audio(self):
         try:
-            import sounddevice as sd
-            if self.play_until > time.time():
-                sd.stop()
+            self.player.stop()
         except Exception:
             pass
         self.play_until = 0.0
@@ -889,9 +964,13 @@ class YTDubber:
                     self.playing_idx = None
                     if self.eng.ducker.ducked and now - self.play_until > 0.5:
                         self.eng.ducker.duck(False)
-                # geçmiş cümleleri atla
-                while self.idx < len(g) and (g[self.idx]["end"] < t - 0.2 or
-                                             (g[self.idx]["start"] < t - 2.5 and self.idx not in self.audio)):
+                # geçmiş cümleleri atla: önceki cümle hâlâ okunuyorsa hemen atma, 3.5 sn'ye kadar arkasından
+                # (hızlandırarak) oku. Sesi gelmediği için atlananları say -> takılma tespiti
+                while self.idx < len(g) and (g[self.idx]["end"] < t - 3.5 or
+                                             (g[self.idx]["start"] < t - 4.0 and self.idx not in self.audio)):
+                    gi = g[self.idx]
+                    if self.idx not in self.audio and gi.get("tr") and not gi.get("silent") and t - gi["start"] < 30:
+                        self.missed.append(now)
                     self.idx += 1
                 if len(self.audio) > 60:        # bellek: geride kalan sesleri at
                     for k in [k for k in list(self.audio) if k < self.idx - 1]:
@@ -902,8 +981,15 @@ class YTDubber:
                 if cur["start"] <= t + 0.05 and self.idx in self.audio:
                     a = self.audio.pop(self.idx)
                     late = t - cur["start"]
-                    if late > 0.4:   # geç kaldıysak baştan küçük bir kısım kes
-                        a = a[int(min(late - 0.4, 0.6) * TTS_SR):]
+                    # geride kaldıysak ya da sıradaki cümleye kadar sığmıyorsa: kesme yok, perdeyi bozmadan hızlandır
+                    nxt = g[self.idx + 1]["start"] if self.idx + 1 < len(g) else cur["end"] + 2.0
+                    avail = max(0.6, (nxt - t) / max(0.5, vrate or 1.0))
+                    dur = len(a) / TTS_SR
+                    speed = 1.0
+                    if dur > avail * 1.04:
+                        speed = min(1.35 if late < 1.5 else 1.5, dur / avail)
+                    if speed > 1.03:
+                        a = self.ses.tsm(a, speed)
                     self.eng.ducker.exe = self.eng.ducker.exe or "brave.exe"
                     self.eng.ducker.level = self.app.cfg["duck"] / 100.0
                     # sadece altyazı (Türkçe video + İbranice seslendirme kapalı): videonun sesine dokunma, ses çalma
@@ -915,7 +1001,7 @@ class YTDubber:
                             self.play_until = now + 0.05
                         else:
                             log(f"ÇAL: #{self.idx} t={t:.1f} '{cur['tr'][:40]}'")
-                            sd.play(a * (self.app.cfg["volume"] / 100.0), TTS_SR, blocking=False)
+                            self.player.play(a, self.app.cfg["volume"] / 100.0)
                             self.play_until = now + len(a) / TTS_SR
                         self.playing_idx = self.idx
                     except Exception as e:
@@ -926,7 +1012,7 @@ class YTDubber:
                         sub = cur["src"] if self.app.cfg.get("learn_he") else cur["tr"]
                         self.app.log_pair(cur["src"], cur["tr"], "TR→İbranice", now, sub=sub)
                     else:
-                        self.app.log_pair(cur["src"], cur["tr"], "altyazı", now)
+                        self.app.log_pair(cur["src"], cur["tr"], "altyazı", now, he=cur.get("he"))
                     self.idx += 1
             except Exception:
                 log("HATA tick\n" + traceback.format_exc())

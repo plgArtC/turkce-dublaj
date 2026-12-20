@@ -24,6 +24,9 @@ subtitles into **language‑learning lessons** (Turkish ↔ Hebrew by default �
 - Çeviri okunurken video sesini kısar, hız ayarı (Uygula düğmeli), F9 ile aç/kapat.
 - Aşamalı ve kendini denetleyen iş sırası: altyazı → çeviri → ses → çalma; denetçi işçileri izler, takılırsa yeniden başlatır.
 - **⟳ Toparlan** düğmesi, sekme değişince otomatik toparlanma. **🔊/🔇** düğmesi ile dublaj sesini anında kes.
+- **Kesintisiz dublaj (v3.4):** Sürekli açık ses akışı; geride kalınca cümle atılmaz, perdeyi bozmadan hızlandırılır (WSOLA).
+  Edge sesi gelmezse Google sesi, o da olmazsa Windows'un kendi (internetsiz) sesi devreye girer. Takılma kendiliğinden
+  algılanır ve toparlanır. Canlı çeviri listesinde her cümlenin **İbranicesi** de görünür.
 - **Akıllı hız:** Seslendirme, cümlenin videoya sığması için gereken hızı önceki cümlelerden öğrenir ve baştan doğru hızla üretir.
 - **Hız (v3):** Kalıcı çeviri önbelleği (bir kez çevrilen anında gelir), açık tutulan bağlantı, Silero VAD ile daha temiz
   ve hızlı tanıma, YouTube Shorts desteği. Türkçe videoyu Türkçe seslendirmez (dil tespiti).
