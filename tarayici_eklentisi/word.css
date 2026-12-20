@@ -1,12 +1,44 @@
-#td-word-tip{position:fixed;z-index:2147483647;pointer-events:none;min-width:120px;max-width:360px;
- padding:10px 16px 11px;border-radius:14px;background:rgba(22,24,44,.78);backdrop-filter:blur(8px);
- -webkit-backdrop-filter:blur(8px);border:1px solid rgba(121,134,203,.55);box-shadow:0 8px 28px rgba(0,0,0,.35);
- font-family:"Segoe UI",system-ui,sans-serif;text-align:center;color:#ECEFF4;opacity:0;transform:translateY(6px);
- transition:opacity .18s ease,transform .18s ease}
-#td-word-tip.on{opacity:1;transform:translateY(0)}
-#td-word-tip .he{font-size:26px;font-weight:600;direction:rtl;line-height:1.25;color:#fff}
-#td-word-tip .rm{font-size:13px;font-style:italic;color:#9FA8DA;margin-top:1px}
-#td-word-tip .tr{font-size:14px;font-weight:700;color:#FFD54F;margin-top:3px}
-#td-word-tip .rt{font-size:11px;color:#80CBC4;margin-top:2px}
-#td-word-tip .hint{font-size:10px;color:#7E87B0;margin-top:5px}
-#td-word-tip .ok{font-size:12px;color:#81C784;margin-top:5px;font-weight:700}
+/* Türkçe Dublaj v3 — sayfa içi kelime kutusu, Alt ile alan seçimi ve sonuç kartı */
+#td-word-tip,#td-card{position:fixed;z-index:2147483647;box-sizing:border-box;
+ font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;color:#EEF0F6;
+ background:rgba(20,21,28,.86);backdrop-filter:blur(14px) saturate(1.3);-webkit-backdrop-filter:blur(14px) saturate(1.3);
+ border:1px solid rgba(255,255,255,.08);border-radius:14px;
+ box-shadow:0 10px 30px rgba(0,0,0,.38),0 1px 0 rgba(255,255,255,.04) inset;
+ opacity:0;transform:translateY(4px) scale(.98);transition:opacity .14s ease,transform .14s ease;letter-spacing:.1px}
+#td-word-tip{pointer-events:none;min-width:96px;max-width:320px;padding:8px 14px 9px;text-align:center}
+#td-word-tip.on,#td-card.on{opacity:1;transform:none}
+#td-word-tip .he{font-size:23px;font-weight:600;direction:rtl;line-height:1.2;color:#fff}
+#td-word-tip .rm{font-size:11.5px;font-style:italic;color:#9AA0BC;margin-top:1px}
+#td-word-tip .tr{font-size:13.5px;font-weight:600;color:#FFD27A;margin-top:3px}
+#td-word-tip .rt{font-size:10.5px;color:#7FD6C8;margin-top:2px}
+#td-word-tip .hint{font-size:9.5px;color:#6E7493;margin-top:5px}
+#td-word-tip .ok{font-size:11.5px;color:#8BE3A8;margin-top:5px;font-weight:600}
+
+html.td-alt,html.td-alt *{cursor:crosshair!important}
+#td-snip{position:fixed;z-index:2147483647;pointer-events:none;border:1.5px solid #8FC8FF;border-radius:6px;
+ background:rgba(120,180,255,.10);box-shadow:0 0 0 9999px rgba(0,0,0,.18)}
+
+#td-card{min-width:220px;max-width:min(520px,92vw);padding:10px 14px 12px;pointer-events:auto;cursor:move;user-select:none}
+#td-card.drag{transition:none;box-shadow:0 16px 40px rgba(0,0,0,.5)}
+#td-card .hd{display:flex;align-items:center;gap:8px;font-size:11px;color:#8E94B0;margin-bottom:6px}
+#td-card .tag{font-weight:600;color:#9FD0FF}
+#td-card .dir{flex:1}
+#td-card .x{cursor:pointer;padding:0 4px;border-radius:6px;color:#8E94B0}
+#td-card .x:hover{background:rgba(255,255,255,.08);color:#fff}
+#td-card .out{font-size:16px;font-weight:600;line-height:1.38;color:#fff;max-height:42vh;overflow:auto}
+#td-card .out.rtl{direction:rtl;font-size:19px}
+#td-card .rm{font-size:11.5px;font-style:italic;color:#9AA0BC;margin-top:3px}
+#td-card .src{font-size:12px;line-height:1.35;color:#7D84A3;margin-top:8px;padding-top:7px;border-top:1px solid rgba(255,255,255,.07);
+ max-height:18vh;overflow:auto}
+#td-card .spin{width:18px;height:18px;margin:4px auto 2px;border-radius:50%;border:2px solid rgba(159,208,255,.25);
+ border-top-color:#9FD0FF;animation:tdspin .7s linear infinite}
+@keyframes tdspin{to{transform:rotate(360deg)}}
+#td-card .ft{display:flex;gap:10px;align-items:center;margin-top:8px;font-size:11px}
+#td-card .cp{cursor:pointer;color:#9FD0FF;padding:2px 6px;border-radius:6px}
+#td-card .cp:hover{background:rgba(159,208,255,.12)}
+#td-card .ft .ok{color:#8BE3A8}
+#td-card .pin{cursor:pointer;color:#FFD27A;padding:2px 6px;border-radius:6px}
+#td-card .pin:hover{background:rgba(255,210,122,.12)}
+#td-word-tip .he.sk{color:#B9BED0;font-size:19px}
+
+#td-card{transition:opacity .22s ease,transform .22s ease}

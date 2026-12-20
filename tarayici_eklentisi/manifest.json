@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Türkçe Dublaj Köprüsü",
-  "version": "1.4",
-  "description": "YouTube altyazısı/saniyesi ve tıklanan kelimenin İbranicesi için bilgisayardaki Türkçe Dublaj programıyla konuşur.",
+  "name": "İbranice Türkçe Öğren Dublaj – Köprü",
+  "version": "3.3",
+  "description": "İbranice Türkçe Öğren Dublaj v3: YouTube altyazı köprüsü, Shift ile kelime bilgisi, Alt+sürükle ile alan çevirisi (sadece bilgisayardaki programla konuşur).",
   "permissions": [
     "scripting",
     "tabs"
