@@ -44,7 +44,8 @@
   window.addEventListener("message", e => {
     if (e.source !== window || !e.data || !e.data.__td) return;
     const d = e.data;
-    sendMsg({ kind: "subs", vid: d.vid || null, url: d.url || "", body: d.body || "", none: !!d.none, spoken: d.spoken || "" });
+    if (d.info) { sendMsg({ kind: "subinfo", vid: d.vid || null, st: d.info }); return; }
+    sendMsg({ kind: "subs", vid: d.vid || null, url: d.url || "", body: d.body || "", none: !!d.none, blocked: !!d.blocked, spoken: d.spoken || "" });
   });
   // program "altyazıyı tekrar yolla" derse
   chrome.runtime.onMessage.addListener(m => { if (m && m.needSubs) window.postMessage({ __tdreq: 1 }, "*"); });

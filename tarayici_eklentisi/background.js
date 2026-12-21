@@ -73,12 +73,70 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     snipOcr(msg, sender.tab).then(sendResponse).catch(e => sendResponse({ error: String(e && e.message || e) }));
     return true;
   }
-  const path = msg.kind === "subs" ? "/subs" : "/state";
-  post(path, msg)
-    .then(r => r.text())
-    .then(t => { if (t === "need_subs" && sender.tab) chrome.tabs.sendMessage(sender.tab.id, { needSubs: true }).catch(() => {}); })
-    .catch(() => {});
+  if (msg.kind === "subinfo") {            // altyazı durumu: simgede net göster
+    if (sender.tab) badge(sender.tab.id, msg.st);
+    if (sender.tab && sender.tab.id === owner) post("/subinfo", msg).catch(() => {});
+    return false;
+  }
+  if (msg.kind === "subs") {
+    if (sender.tab) badge(sender.tab.id, msg.none ? "yok" : msg.blocked ? "engel" : "var");
+    post("/subs", Object.assign(msg, { owner: !!sender.tab && sender.tab.id === owner })).catch(() => {});
+    return false;
+  }
+  if (msg.kind === "state" && sender.tab) {
+    if (!pickOwner(sender.tab, msg)) return false;      // dublaj sadece TEK sekmeyi takip eder
+    post("/state", msg)
+      .then(r => r.text())
+      .then(t => { if (t === "need_subs") chrome.tabs.sendMessage(sender.tab.id, { needSubs: true }).catch(() => {}); })
+      .catch(() => {});
+  }
 });
+
+// ---------------------------------------------------------------- hangi sekme takip edilir? (tek karar yeri)
+// Kural: en son ÖNE getirdiğin ya da OYNATTIĞIN YouTube sekmesi. Arkadaki sekmeler dublajı karıştıramaz.
+let owner = null, ownerSeen = 0, ownerVid = null;
+const lastSt = new Map();                // tabId -> {playing, visible, at}
+function score(st) { return (st.playing ? 2 : 0) + (st.visible ? 1 : 0); }
+function pickOwner(tab, msg) {
+  const now = Date.now(), id = tab.id;
+  const me = { playing: !msg.paused && !msg.ad, visible: !msg.hidden, at: now };
+  const was = lastSt.get(id);
+  lastSt.set(id, me);
+  if (owner === id) { ownerSeen = now; switchVid(msg); return true; }
+  const o = owner != null ? lastSt.get(owner) : null;
+  const stale = !o || now - o.at > 2500;                       // eski sahibi sustu / kapandı
+  const startedHere = me.playing && !(was && was.playing);     // bu sekmede oynat'a basıldı
+  if (stale || startedHere || score(me) > score(o)) {
+    owner = id; ownerSeen = now; ownerVid = null;
+    msg.switched = true;
+    switchVid(msg);
+    return true;
+  }
+  return false;
+}
+function switchVid(msg) {
+  if (msg.vid !== ownerVid) { ownerVid = msg.vid; msg.switched = true; }
+}
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  chrome.tabs.get(tabId).then(t => {
+    if (t && /youtube\.com\/(watch|shorts|live|embed)/.test(t.url || "")) { owner = tabId; ownerVid = null; }
+  }).catch(() => {});
+});
+chrome.tabs.onRemoved.addListener(id => { lastSt.delete(id); if (id === owner) owner = null; });
+
+// ---------------------------------------------------------------- simgede altyazı durumu
+const BADGE = { var: ["ALT", "#2E9E5B"], alindi: ["ALT", "#2E9E5B"], yok: ["YOK", "#8A8FA3"],
+                engel: ["!", "#E5484D"], bak: ["…", "#C9A227"], transkript: ["TRS", "#2E7DD1"] };
+function badge(tabId, st) {
+  const b = BADGE[st];
+  if (!b || !chrome.action) return;
+  chrome.action.setBadgeText({ tabId, text: b[0] }).catch(() => {});
+  chrome.action.setBadgeBackgroundColor({ tabId, color: b[1] }).catch(() => {});
+  const tip = { var: "Altyazı var, alındı", alindi: "Altyazı alındı", yok: "Bu videoda altyazı YOK -> dinleyerek çeviri",
+                engel: "YouTube altyazıyı kısıtladı -> transkript deneniyor", bak: "Altyazı aranıyor…",
+                transkript: "Altyazı transkriptten alındı" }[st];
+  chrome.action.setTitle({ tabId, title: "Dublaj köprüsü — " + tip }).catch(() => {});
+}
 
 // Eklenti güncellenince / tarayıcı açılınca: açık sekmelere betikleri yeniden yükle (F5 gerekmez)
 async function reinject() {

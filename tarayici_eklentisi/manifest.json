@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "İbranice Türkçe Öğren Dublaj – Köprü",
-  "version": "3.3",
+  "version": "3.7",
   "description": "İbranice Türkçe Öğren Dublaj v3: YouTube altyazı köprüsü, Shift ile kelime bilgisi, Alt+sürükle ile alan çevirisi (sadece bilgisayardaki programla konuşur).",
   "permissions": [
     "scripting",
@@ -12,6 +12,9 @@
     "*://*.youtube.com/*",
     "<all_urls>"
   ],
+  "action": {
+    "default_title": "Dublaj köprüsü"
+  },
   "background": {
     "service_worker": "background.js"
   },
