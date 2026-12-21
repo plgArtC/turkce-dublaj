@@ -1077,6 +1077,9 @@ class Subtitle(tk.Toplevel):
             try:
                 import sounddevice as sd
                 sd.stop()
+                pl = getattr(self.app.engine, "_player", None)
+                if pl is not None:
+                    pl.stop()
                 self.app.engine.ducker.duck(False)
             except Exception:
                 pass

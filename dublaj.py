@@ -462,13 +462,26 @@ class Engine:
                 continue
             backlog = self.tts_q.qsize() + self.play_q.qsize()
             rate = int(self.cfg["rate"]) + min(backlog * 15, 45)   # geride kalınca hızlan
-            try:
-                mp3 = loop.run_until_complete(synth(text, voice[0], f"+{rate}%", voice[1]))
-                pcm = miniaudio.decode(mp3, output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=24000)
-                arr = np.frombuffer(pcm.samples, np.int16).astype(np.float32) / 32768.0
+            arr = None
+            if time.time() > getattr(self, "_edge_off", 0):
+                try:   # Edge sesi en fazla 7 sn beklenir; gelmezse yedek ses -> dublaj susmaz
+                    mp3 = loop.run_until_complete(asyncio.wait_for(synth(text, voice[0], f"+{rate}%", voice[1]), 7))
+                    pcm = miniaudio.decode(mp3, output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=24000)
+                    arr = np.frombuffer(pcm.samples, np.int16).astype(np.float32) / 32768.0
+                    self._edge_fail = 0
+                except Exception as e:
+                    self._edge_fail = getattr(self, "_edge_fail", 0) + 1
+                    ytmode.log(f"ANLIK ses (Edge) olmadı: {e!r}")
+                    if self._edge_fail >= 2:
+                        self._edge_off = time.time() + 60
+            if arr is None:
+                try:
+                    import ses
+                    arr, _ = ses.fallback_tts(text, voice[0][:2])
+                except Exception:
+                    arr = None
+            if arr is not None and len(arr):
                 self.play_q.put((arr, t_end))
-            except Exception as e:
-                self.ui.log_sys(f"Seslendirme hatası: {e}")
 
     def _play_loop(self):
         import sounddevice as sd
@@ -484,8 +497,14 @@ class Engine:
             self.ducker.level = self.cfg["duck"] / 100.0
             self.ducker.duck(True)
             self.ui.set_latency(time.time() - t_end)
-            try:
-                sd.play(arr * (self.cfg["volume"] / 100.0), 24000, blocking=True)
+            try:   # hep açık tek ses kanalı: her cümlede ses aygıtı yeniden açılmaz, cümleler arası boşluk/kesik olmaz
+                if not hasattr(self, "_player"):
+                    import ses
+                    self._player = ses.Player(24000)
+                while self._player.remaining() > 0.03 and self.running and not self.yt_active:
+                    time.sleep(0.02)
+                self._player.play(arr * (self.cfg["volume"] / 100.0))
+                time.sleep(max(0.0, len(arr) / 24000 - 0.05))
             except Exception as e:
                 self.ui.log_sys(f"Çalma hatası: {e}")
 
@@ -517,7 +536,7 @@ class App(ctk.CTk):
         head = ctk.CTkFrame(self, fg_color="transparent")
         head.pack(fill="x", padx=20, pady=(16, 4))
         ctk.CTkLabel(head, text="🎙  " + APP_NAME, font=T.f(24, "bold")).pack(side="left")
-        ctk.CTkLabel(head, text="v3.5", font=T.f(12, "bold"), text_color=ACCENT).pack(side="left", padx=(8, 0), pady=(8, 0))
+        ctk.CTkLabel(head, text="v3.6", font=T.f(12, "bold"), text_color=ACCENT).pack(side="left", padx=(8, 0), pady=(8, 0))
         ctk.CTkButton(head, text="✂  Ekrandan çevir  (F8)", height=34, corner_radius=10, font=T.f(13, "bold"),
                       fg_color="#22304A", hover_color="#2C3E5E", text_color="#9FD0FF",
                       command=self.snip).pack(side="right")

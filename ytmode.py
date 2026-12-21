@@ -220,8 +220,12 @@ class _H(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length", 0))
             data = json.loads(self.rfile.read(n))
             if self.path.startswith("/subs"):
-                log(f"SUBS gelen: vid={data.get('vid')} spoken={data.get('spoken')} none={data.get('none')} "
-                    f"len={len(data.get('body') or '')} url={str(data.get('url'))[:90]}")
+                k = (data.get('vid'), len(data.get('body') or ''))
+                seen = self.owner.__dict__.setdefault("_subs_seen", set())
+                if k not in seen:                    # aynı altyazı tekrar tekrar gelirse günlüğü doldurmasın
+                    seen.add(k)
+                    log(f"SUBS gelen: vid={data.get('vid')} spoken={data.get('spoken')} none={data.get('none')} "
+                        f"len={len(data.get('body') or '')} url={str(data.get('url'))[:90]}")
                 self.owner.on_subs(data)
             elif self.path.startswith("/ocr"):
                 import ekran
@@ -245,6 +249,8 @@ class _H(BaseHTTPRequestHandler):
                 if ok:
                     self.owner.app.post(lambda: getattr(self.owner.app, "archive", None) and self.owner.app.archive.refresh())
                 reply = json.dumps({"ok": ok}).encode()
+            elif self.path.startswith("/subinfo"):
+                self.owner.on_subinfo(data)
             elif self.path.startswith("/say"):
                 if data.get("text"):
                     self.owner.app.learner.say(data["text"])
@@ -331,6 +337,7 @@ class YTDubber:
         self.nosubs = set()
         self.failed = set()
         self.last_need = 0.0
+        self.not_tr, self.spoken_tr = set(), set()
         _H.owner = self
         try:
             srv = ThreadingHTTPServer(("127.0.0.1", PORT), _H)
@@ -363,7 +370,9 @@ class YTDubber:
         with self.lock:
             # birden çok YouTube sekmesi varsa: oynayan sekme önceliklidir
             cur = self.st
-            if cur and s.get("vid") != cur.get("vid") and now - self.st_time < 1.5:
+            if s.get("switched"):
+                log(f"SEKME/VİDEO seçildi: {s.get('vid')}  başlık={s.get('title','')[:50]}")
+            if cur and s.get("vid") != cur.get("vid") and now - self.st_time < 1.5 and not s.get("switched"):
                 # birden çok YouTube sekmesi: önde (görünen) sekme önceliklidir; ikisi de aynıysa oynayan kazanır
                 if s.get("hidden") and not cur.get("hidden"):
                     return False
@@ -390,7 +399,10 @@ class YTDubber:
                 self.app.log_sys("Sayfa yenilendi / video sarıldı — YouTube altyazısı yeniden deneniyor.")
                 self._begin(vid)
         if (vid and self._wanted() and self.groups is None and not self._busy()
-                and vid not in self.raw and vid not in self.nosubs and now - self.last_need > 1):
+                and vid not in self.raw and vid not in self.nosubs
+                and now - self.last_need > (2 if now - self.vs(vid)["t0"] < 15 else 20)):
+            # ilk 15 sn sık sık, sonra 20 sn'de bir sor: YouTube'u boğup "çok istek" engeli yemeyelim;
+            # dinleyerek çeviriye düştüysek bile altyazı gelince ona geçeriz
             self.last_need = now
             return True
         return False
@@ -559,7 +571,12 @@ class YTDubber:
         self._checked = (v, self.gen)
         title = (self.st or {}).get("title", "")
         he_mode = any(x.get("lang") == "he" for x in g[:5])
-        if he_mode and title and not looks_turkish(title):
+        done = self.__dict__.setdefault("_cons_done", set())
+        if he_mode and title and not looks_turkish(title) and v not in done and v not in self.spoken_tr:
+            # sadece BİR kez; ve yeniden işlerken artık Türkçe sayma (eskiden her saniye baştan başlayıp
+            # dublajı kesiyordu)
+            done.add(v)
+            self.not_tr.add(v)
             self.recover("video Türkçe görünmüyor, İbranice yerine Türkçe dublaja dönülüyor")
 
     def _plan_tick(self):
@@ -595,6 +612,20 @@ class YTDubber:
     def _wanted(self):
         return self.eng.running and self.app.cfg.get("mode", "Otomatik") == "Otomatik"
 
+    SUBINFO = {"bak": "YouTube altyazısı aranıyor…", "var": "YouTube altyazısı var ✓ altyazıdan seslendiriliyor",
+               "transkript": "Altyazı YouTube transkriptinden alındı ✓",
+               "engel": "YouTube altyazıyı kısıtladı → dinleyerek çeviri (altyazı açılınca ona geçer)"}
+
+    def on_subinfo(self, d):
+        """Eklenti altyazı durumunu bildiriyor: arayüzde net göster."""
+        st, vid = d.get("st"), d.get("vid")
+        if vid and vid == self.vid and st in self.SUBINFO:
+            if st == "bak" and (vid in self.raw or self.groups is not None):
+                return
+            self.app.status(self.SUBINFO[st])
+            if st != "bak":
+                log(f"ALTYAZI durumu: {vid} -> {st}")
+
     def on_subs(self, d):
         """Eklenti, YouTube'un kendi oynatıcısının indirdiği altyazıyı yolladı (en hızlı yol)."""
         vid = d.get("vid")
@@ -603,7 +634,15 @@ class YTDubber:
             vid = m.group(1) if m else None
         if not vid:
             return
+        if d.get("blocked"):
+            if not getattr(self, "_blocked_said", False):
+                self._blocked_said = True
+                log("ALTYAZI ENGELİ: YouTube altyazı adresine 'çok istek' sayfası döndürüyor -> transkript deneniyor")
+                self.app.log_sys("YouTube altyazı indirmeyi geçici olarak kısıtlamış (çok istek). Transkript panelinden "
+                                 "alınmaya çalışılıyor; olmazsa dinleyerek çeviririm, altyazı açılınca kendiliğinden ona geçerim.")
+            return
         if d.get("none"):
+            log(f"ALTYAZI YOK: {vid} (YouTube'da bu video için altyazı yok) -> hemen dinleyerek çeviri")
             self.nosubs.add(vid)
             if vid == self.vid and self.groups is None:
                 self.label = "bu videoda altyazı yok → dinleme modu"
@@ -614,19 +653,26 @@ class YTDubber:
             snips = parse_caption_body(body)
         except Exception:
             snips = []
-        if not snips or vid in self.raw:
+        if not snips:
+            return
+        if vid in self.raw:
             return
         url = d.get("url", "")
         lang = (re.search(r"[?&]lang=([\w-]+)", url) or [None, "?"])[1]
         asr = "kind=asr" in url
         spoken = (d.get("spoken") or "").split("-")[0].lower()
         title = (self.st or {}).get("title", "") if (self.st or {}).get("vid") == vid else ""
-        is_tr = lang.split("-")[0] == "tr" and "tlang=" not in url and (
+        is_tr = lang.split("-")[0] == "tr" and "tlang=" not in url and vid not in self.not_tr and (
             spoken == "tr" or (spoken == "" and looks_turkish(title)))
+        if spoken == "tr":
+            self.spoken_tr.add(vid)
         self.raw[vid] = (snips, f"{lang} ({'otomatik' if asr else 'elle yazılmış'}) altyazı", is_tr)
         while len(self.raw) > 12:                 # bellek: sadece son videoların altyazısı kalsın
             self.raw.pop(next(iter(self.raw)))
         if vid == self.vid and self.groups is None:
+            if self.vs(vid).get("fb"):
+                log(f"ALTYAZI sonradan geldi: {vid} -> dinleyerek çeviriden altyazıya geçiliyor")
+                self.app.log_sys("YouTube altyazısı bulundu ✓ Dinleyerek çeviri bırakıldı, altyazıdan seslendiriliyor.")
             self._use_raw(vid)
 
     def _busy(self):
